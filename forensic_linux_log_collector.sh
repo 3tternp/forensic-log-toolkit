@@ -8,10 +8,13 @@
 #          Output: Structured CSV + human-readable TXT report for forensic use
 # =============================================================================
 
-set -euo pipefail
+# No "set -e": a search with no matches or a missing source must never stop
+# the collection partway through.
+set -uo pipefail
 
 # ─── CONFIGURATION ──────────────────────────────────────────────────────────
-SCRIPT_VERSION="2.0"
+SCRIPT_VERSION="2.1"
+REPORT_LIMIT=500   # newest lines shown per log section in the TXT report
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 HOSTNAME_VAL=$(hostname)
 OUTPUT_DIR="./forensic_logs_${HOSTNAME_VAL}_${TIMESTAMP}"
@@ -74,6 +77,52 @@ safe_run() {
     eval "$1" 2>/dev/null || true
 }
 
+# List a log and its rotations (name.1, name-YYYYMMDD, compressed), oldest first
+log_files() {
+    local dir base
+    dir=$(dirname "$1"); base=$(basename "$1")
+    find "$dir" -maxdepth 1 -type f \( -name "$base" -o -name "${base}.[0-9]*" -o -name "${base}-[0-9]*" \) \
+        -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2-
+}
+
+has_log() { [[ -n "$(log_files "$1")" ]]; }
+
+# Print the full content of each named log, including rotations
+log_stream() {
+    local base f
+    for base in "$@"; do
+        while IFS= read -r f; do
+            case "$f" in
+                *.gz)  gzip  -dc  "$f" ;;
+                *.bz2) bzip2 -dc  "$f" ;;
+                *.xz)  xz    -dc  "$f" ;;
+                *.zst) zstd  -dcq "$f" ;;
+                *)     cat "$f" ;;
+            esac 2>/dev/null
+        done < <(log_files "$base")
+    done
+}
+
+# Authentication messages: auth.log / secure, else the journal (hosts without
+# rsyslog), else /var/log/messages
+auth_stream() {
+    if has_log /var/log/auth.log || has_log /var/log/secure; then
+        log_stream /var/log/auth.log /var/log/secure
+    elif command -v journalctl &>/dev/null; then
+        journalctl SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 --no-pager -o short 2>/dev/null
+    else
+        log_stream /var/log/messages
+    fi
+}
+
+# Run last/lastb over the current and rotated login databases, newest first
+last_all() {
+    local cmd="$1" db="$2" f; shift 2
+    log_files "$db" | tac | while IFS= read -r f; do
+        "$cmd" "$@" -f "$f" 2>/dev/null | grep -Ev '^$|^[bw]tmp.* begins'
+    done
+}
+
 # ─── SETUP ──────────────────────────────────────────────────────────────────
 setup() {
     mkdir -p "${OUTPUT_DIR}" "${CSV_DIR}" "${RAW_DIR}"
@@ -90,7 +139,7 @@ get_install_date() {
 
     # Method 1: filesystem root inode creation
     if stat / &>/dev/null; then
-        install_date=$(stat / 2>/dev/null | grep -i "birth\|create" | awk '{print $2, $3}' | head -1)
+        install_date=$(stat / 2>/dev/null | grep -iE "(birth|create): *[0-9]" | awk '{print $2, $3}' | head -1)
     fi
 
     # Method 2: dpkg log (Debian/Ubuntu)
@@ -98,9 +147,11 @@ get_install_date() {
         install_date=$(head -1 /var/log/dpkg.log | awk '{print $1, $2}')
     fi
 
-    # Method 3: oldest rpm transaction (RHEL/CentOS)
+    # Method 3: oldest installed rpm package (RHEL/CentOS)
     if [[ -z "$install_date" ]] && command -v rpm &>/dev/null; then
-        install_date=$(rpm -qi bash 2>/dev/null | grep "Install Date" | awk -F: '{print $2}' | xargs)
+        local epoch
+        epoch=$(rpm -qa --queryformat '%{INSTALLTIME}\n' 2>/dev/null | grep -E '^[0-9]+$' | sort -n | head -1)
+        [[ -n "$epoch" ]] && install_date=$(date -d "@${epoch}" '+%Y-%m-%d %H:%M:%S %z')
     fi
 
     # Method 4: /lost+found ctime
@@ -167,9 +218,9 @@ collect_auth_logs() {
     csv_header "auth_successful_logins.csv" "timestamp,username,source_ip,terminal,pid,status"
     {
         echo "[Successful Logins — last 10000 entries]"
-        last -F 2>/dev/null | head -200 | awk '{
+        last_all last /var/log/wtmp -F | awk '{
             printf "%-20s %-15s %-20s %-15s %s\n", $1, $3, $4" "$5" "$6" "$7, $2, $8
-        }' | tee >(awk 'NF{print "\""$1"\",\""$2"\",\""$3"\",\""$4"\",\"\",\"success\""}' >> "${CSV_DIR}/auth_successful_logins.csv")
+        }' | tee >(awk 'NF{print "\""$1"\",\""$2"\",\""$3"\",\""$4"\",\"\",\"success\""}' >> "${CSV_DIR}/auth_successful_logins.csv") | awk 'NR<=200'
     } >> "$REPORT_FILE"
 
     # Failed logins
@@ -177,20 +228,15 @@ collect_auth_logs() {
     {
         echo ""
         echo "[Failed Login Attempts]"
-        for logfile in /var/log/auth.log /var/log/secure /var/log/messages; do
-            if [[ -f "$logfile" ]]; then
-                grep -i "failed\|invalid\|authentication failure\|FAILED" "$logfile" 2>/dev/null | \
-                awk '{
-                    ts=$1" "$2" "$3; user="unknown"; ip="unknown"
-                    for(i=1;i<=NF;i++){
-                        if($i ~ /user=/) {split($i,a,"="); user=a[2]}
-                        if($i ~ /from/) ip=$(i+1)
-                    }
-                    printf "[%s] User=%-20s IP=%-18s MSG=%s\n", ts, user, ip, $0
-                }' | head -500 | tee >(awk '{print "\""$2"\",\""$3"\",\""$5"\",\"password\",\"\""}' >> "${CSV_DIR}/auth_failed_logins.csv")
-                break
-            fi
-        done
+        auth_stream | grep -i "failed\|invalid\|authentication failure\|FAILED" 2>/dev/null | \
+        awk '{
+            ts=$1" "$2" "$3; user="unknown"; ip="unknown"
+            for(i=1;i<=NF;i++){
+                if($i ~ /user=/) {split($i,a,"="); user=a[2]}
+                if($i ~ /from/) ip=$(i+1)
+            }
+            printf "[%s] User=%-20s IP=%-18s MSG=%s\n", ts, user, ip, $0
+        }' | tee >(awk '{print "\""$2"\",\""$3"\",\""$5"\",\"password\",\"\""}' >> "${CSV_DIR}/auth_failed_logins.csv") | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 
     # SSH logins
@@ -198,24 +244,19 @@ collect_auth_logs() {
     {
         echo ""
         echo "[SSH Login Activity]"
-        for logfile in /var/log/auth.log /var/log/secure; do
-            if [[ -f "$logfile" ]]; then
-                grep -i "sshd\|ssh2" "$logfile" 2>/dev/null | grep -i "accepted\|failed\|disconnect\|invalid" | \
-                awk '{
-                    ts=$1" "$2" "$3; event="unknown"; user="unknown"; ip="unknown"
-                    if($0 ~ /Accepted/) event="ACCEPTED"
-                    if($0 ~ /Failed/)   event="FAILED"
-                    if($0 ~ /Invalid/)  event="INVALID"
-                    if($0 ~ /Disconnect/) event="DISCONNECT"
-                    for(i=1;i<=NF;i++){
-                        if($i=="for"||$i=="user") user=$(i+1)
-                        if($i=="from") ip=$(i+1)
-                    }
-                    printf "[%s] %-12s User=%-20s IP=%s\n", ts, event, user, ip
-                }' | head -500 | tee >(awk '{print "\""$1" "$2" "$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\"\""}' >> "${CSV_DIR}/ssh_logins.csv")
-                break
-            fi
-        done
+        auth_stream | grep -i "sshd\|ssh2" 2>/dev/null | grep -i "accepted\|failed\|disconnect\|invalid" | \
+        awk '{
+            ts=$1" "$2" "$3; event="unknown"; user="unknown"; ip="unknown"
+            if($0 ~ /Accepted/) event="ACCEPTED"
+            if($0 ~ /Failed/)   event="FAILED"
+            if($0 ~ /Invalid/)  event="INVALID"
+            if($0 ~ /Disconnect/) event="DISCONNECT"
+            for(i=1;i<=NF;i++){
+                if($i=="for"||$i=="user") user=$(i+1)
+                if($i=="from") ip=$(i+1)
+            }
+            printf "[%s] %-12s User=%-20s IP=%s\n", ts, event, user, ip
+        }' | tee >(awk '{print "\""$1" "$2" "$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\"\""}' >> "${CSV_DIR}/ssh_logins.csv") | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 
     # Sudo usage
@@ -223,20 +264,15 @@ collect_auth_logs() {
     {
         echo ""
         echo "[Sudo Command Usage]"
-        for logfile in /var/log/auth.log /var/log/secure; do
-            if [[ -f "$logfile" ]]; then
-                grep "sudo:" "$logfile" 2>/dev/null | \
-                awk '{
-                    ts=$1" "$2" "$3; user="?"; cmd="?"
-                    for(i=1;i<=NF;i++){
-                        if($i ~ /^TTY=/) tty=$i
-                        if($i == "COMMAND=") cmd=substr($0, index($0,"COMMAND="))
-                    }
-                    print "["ts"]", $0
-                }' | head -300 | tee >(awk '{print "\""$1" "$2" "$3"\",\""$5"\",\"\",\""substr($0, index($0,"COMMAND")+8)"\",\"\",\"\""}' >> "${CSV_DIR}/sudo_usage.csv")
-                break
-            fi
-        done
+        auth_stream | grep "sudo:" 2>/dev/null | \
+        awk '{
+            ts=$1" "$2" "$3; user="?"; cmd="?"
+            for(i=1;i<=NF;i++){
+                if($i ~ /^TTY=/) tty=$i
+                if($i == "COMMAND=") cmd=substr($0, index($0,"COMMAND="))
+            }
+            print "["ts"]", $0
+        }' | tee >(awk '{print "\""$1" "$2" "$3"\",\""$5"\",\"\",\""substr($0, index($0,"COMMAND")+8)"\",\"\",\"\""}' >> "${CSV_DIR}/sudo_usage.csv") | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 }
 
@@ -257,12 +293,12 @@ collect_system_logs() {
             if($0 ~ /fail|Fail/)   level="FAIL"
             if($0 ~ /panic|Panic/) level="CRITICAL"
             printf "[%s] [%-8s] %s\n", ts, level, substr($0, index($0,$3))
-        }' | head -500 | tee >(awk -F'\t' '{print "\""$1"\",\""$2"\",\"\",\""$3"\""}' >> "${CSV_DIR}/kernel_events.csv")
+        }' | tee >(awk -F'\t' '{print "\""$1"\",\""$2"\",\"\",\""$3"\""}' >> "${CSV_DIR}/kernel_events.csv") | tail -n "$REPORT_LIMIT"
 
         echo ""
         echo "[SystemD Journal — Critical/Error (last 1000 entries)]"
         if command -v journalctl &>/dev/null; then
-            journalctl -p err..emerg --no-pager --output=short-iso 2>/dev/null | head -500 | \
+            journalctl -p err..emerg --no-pager --output=short-iso 2>/dev/null | tail -n "$REPORT_LIMIT" | \
             awk '{
                 ts=$1; host=$2; unit=$3
                 msg=substr($0, index($0,$4))
@@ -286,7 +322,7 @@ collect_system_logs() {
         echo "[Service Start/Stop Events (journald)]"
         if command -v journalctl &>/dev/null; then
             journalctl --no-pager -o short-iso 2>/dev/null | \
-            grep -E "Started|Stopped|Failed|Starting|Stopping|systemd\[1\]" | head -500 | \
+            grep -E "Started|Stopped|Failed|Starting|Stopping|systemd\[1\]" | \
             awk '{
                 ts=$1; unit="unknown"; event="unknown"
                 if($0 ~ /Started/)  event="STARTED"
@@ -294,7 +330,7 @@ collect_system_logs() {
                 if($0 ~ /Failed/)   event="FAILED"
                 if($0 ~ /Starting/) event="STARTING"
                 print "["ts"]", event, substr($0, index($0,$4))
-            }' | tee >(awk '{print "\""$1"\",\""$3"\",\""$2"\",\"\",\"\""}' >> "${CSV_DIR}/service_events.csv")
+            }' | tee >(awk '{print "\""$1"\",\""$3"\",\""$2"\",\"\",\"\""}' >> "${CSV_DIR}/service_events.csv") | tail -n "$REPORT_LIMIT"
         fi
     } >> "$REPORT_FILE"
 }
@@ -317,7 +353,7 @@ collect_security_logs() {
             mtime=$(echo "$stat_out" | awk '{print $4,$5}')
             printf "%-15s %-10s %-10s %-60s %s\n" "$perms" "$owner" "$group" "$f" "$mtime"
             echo "\"${perms}\",\"${owner}\",\"${group}\",\"${f}\",\"${mtime}\"" >> "${CSV_DIR}/suid_sgid_files.csv"
-        done | head -200
+        done
     } >> "$REPORT_FILE"
 
     # World-writable files
@@ -326,7 +362,7 @@ collect_security_logs() {
         echo ""
         echo "[World-Writable Files (excl. /proc /sys /dev /run)]"
         find / -xdev -not \( -path /proc -prune -o -path /sys -prune -o -path /dev -prune -o -path /run -prune \) \
-            -perm -o+w -type f 2>/dev/null | head -100 | \
+            -perm -o+w -type f 2>/dev/null | \
         while read -r f; do
             perms=$(stat -c "%A" "$f" 2>/dev/null)
             owner=$(stat -c "%U" "$f" 2>/dev/null)
@@ -341,7 +377,7 @@ collect_security_logs() {
         echo ""
         echo "[Cron Jobs — All Users]"
         # System crontabs
-        for cfile in /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*; do
+        for cfile in /etc/crontab /etc/cron.d/* /var/spool/cron/* /var/spool/cron/crontabs/*; do
             if [[ -f "$cfile" ]]; then
                 echo "  [FILE: $cfile]"
                 grep -v "^#\|^$" "$cfile" 2>/dev/null | while IFS= read -r line; do
@@ -352,9 +388,9 @@ collect_security_logs() {
         done
         # Cron log
         for logfile in /var/log/cron /var/log/cron.log /var/log/syslog; do
-            if [[ -f "$logfile" ]]; then
+            if has_log "$logfile"; then
                 echo "  [Cron Execution Log — last 200]"
-                grep -i "cron\|CMD" "$logfile" 2>/dev/null | tail -200 | \
+                log_stream "$logfile" | grep -i "cron\|CMD" | tail -200 | \
                 awk '{print "  ["$1,$2,$3"]", substr($0,index($0,$5))}'
                 break
             fi
@@ -366,9 +402,8 @@ collect_security_logs() {
     {
         echo ""
         echo "[Firewall Block Events]"
-        for logfile in /var/log/ufw.log /var/log/firewalld /var/log/messages /var/log/syslog; do
-            if [[ -f "$logfile" ]]; then
-                grep -E "UFW BLOCK|REJECT|DROP|DENY" "$logfile" 2>/dev/null | head -300 | \
+        log_stream /var/log/ufw.log /var/log/firewalld /var/log/messages /var/log/syslog | \
+        grep -E "UFW BLOCK|REJECT|DROP|DENY" | awk '!seen[$0]++' | \
                 awk '{
                     ts=$1" "$2" "$3; action="BLOCK"; proto="?"; src="?"; dst="?"; sport="?"; dport="?"; iface="?"
                     for(i=1;i<=NF;i++){
@@ -381,10 +416,7 @@ collect_security_logs() {
                     }
                     printf "[%s] %-6s PROTO=%-5s SRC=%-18s:%-6s DST=%-18s:%-6s IFACE=%s\n", ts, action, proto, src, sport, dst, dport, iface
                     printf "\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n", ts, action, proto, src, sport, dst, dport, iface >> "/dev/fd/3"
-                }' 3>> "${CSV_DIR}/firewall_blocks.csv"
-                break
-            fi
-        done
+                }' 3>> "${CSV_DIR}/firewall_blocks.csv" | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 
     # AppArmor / SELinux denials
@@ -392,9 +424,9 @@ collect_security_logs() {
         echo ""
         echo "[AppArmor / SELinux Denial Events]"
         for logfile in /var/log/audit/audit.log /var/log/kern.log /var/log/syslog; do
-            if [[ -f "$logfile" ]]; then
-                grep -E "apparmor=\"DENIED\"|avc:.*denied|selinux.*denied" "$logfile" 2>/dev/null | \
-                awk '{print "["$1,$2,$3"]", $0}' | head -200
+            if has_log "$logfile"; then
+                log_stream "$logfile" | grep -E "apparmor=\"DENIED\"|avc:.*denied|selinux.*denied" | \
+                awk '{print "["$1,$2,$3"]", $0}' | tail -n "$REPORT_LIMIT"
                 break
             fi
         done
@@ -412,10 +444,10 @@ collect_application_logs() {
         echo "[Web Server Access Logs]"
         local found=false
         for logfile in /var/log/apache2/access.log /var/log/httpd/access_log /var/log/nginx/access.log; do
-            if [[ -f "$logfile" ]]; then
+            if has_log "$logfile"; then
                 found=true
                 echo "  [Source: $logfile]"
-                awk '{
+                log_stream "$logfile" | awk '{
                     ip=$1; ts=substr($4,2); method=$6; uri=$7; status=$9; bytes=$10
                     ua="unknown"
                     # Combined log format user-agent
@@ -426,8 +458,8 @@ collect_application_logs() {
                     if(status ~ /^5/) flag=" [SERVER_ERR]"
                     if(uri ~ /\.\.\/|union.*select|script.*>|<.*>|\x00/) flag=" [!SUSPICIOUS!]"
                     printf "  [%s] %-18s %-8s %-50s %s%s\n", ts, ip, method, uri, status, flag
-                }' "$logfile" | head -500 | \
-                tee >(awk '{print "\""$2"\",\""$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\""substr($0,index($0,$7))"\""}' >> "${CSV_DIR}/web_access.csv")
+                }' | \
+                tee >(awk '{print "\""$2"\",\""$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\""substr($0,index($0,$7))"\""}' >> "${CSV_DIR}/web_access.csv") | tail -n "$REPORT_LIMIT"
             fi
         done
         $found || echo "  No web server logs found."
@@ -435,16 +467,16 @@ collect_application_logs() {
         echo ""
         echo "[Web Server Error Logs]"
         for logfile in /var/log/apache2/error.log /var/log/httpd/error_log /var/log/nginx/error.log; do
-            if [[ -f "$logfile" ]]; then
+            if has_log "$logfile"; then
                 echo "  [Source: $logfile]"
-                awk '{
+                log_stream "$logfile" | awk '{
                     level="INFO"
                     if($0 ~ /\[error\]/)  level="ERROR"
                     if($0 ~ /\[crit\]/)   level="CRITICAL"
                     if($0 ~ /\[alert\]/)  level="ALERT"
                     if($0 ~ /\[emerg\]/)  level="EMERGENCY"
                     printf "  [%-10s] %s\n", level, $0
-                }' "$logfile" | head -200
+                }' | tail -n "$REPORT_LIMIT"
             fi
         done
     } >> "$REPORT_FILE"
@@ -458,7 +490,7 @@ collect_application_logs() {
             if [[ -f "$logfile" ]]; then
                 echo "  [Source: $logfile]"
                 grep -E "ERROR|WARN|FATAL|connect|disconnect|denied|fail" "$logfile" 2>/dev/null | \
-                awk '{print "  "$0}' | head -200
+                awk '{print "  "$0}' | tail -n "$REPORT_LIMIT"
             fi
         done
     } >> "$REPORT_FILE"
@@ -468,17 +500,33 @@ collect_application_logs() {
     {
         echo ""
         echo "[Package Installation History]"
-        if [[ -f /var/log/dpkg.log ]]; then
+        if has_log /var/log/dpkg.log; then
             echo "  [dpkg — Debian/Ubuntu]"
-            grep " install \| upgrade \| remove " /var/log/dpkg.log 2>/dev/null | \
+            log_stream /var/log/dpkg.log | grep " install \| upgrade \| remove " | \
             awk '{printf "  [%s %s] %-10s %-40s %s\n", $1, $2, $3, $4, $5}' | \
             tee >(awk '{print "\""$1" "$2"\",\""$3"\",\""$4"\",\""$5"\""}' >> "${CSV_DIR}/package_installs.csv")
         fi
         if command -v rpm &>/dev/null; then
             echo "  [RPM — RHEL/CentOS]"
-            rpm -qa --queryformat "%{INSTALLTIME:date} | %-40{NAME} | %{VERSION}\n" 2>/dev/null | sort | \
+            rpm -qa --queryformat "%{INSTALLTIME}\t%{INSTALLTIME:date} | %-40{NAME} | %{VERSION}-%{RELEASE}\n" 2>/dev/null | \
+            sort -n | cut -f2- | \
             tee >(awk -F'|' '{print "\""$1"\",\"install\",\""$2"\",\""$3"\""}' >> "${CSV_DIR}/package_installs.csv")
         fi
+        # dnf/yum transaction logs also record upgrades and removals
+        local pkglog
+        for pkglog in /var/log/yum.log /var/log/dnf.rpm.log /var/log/dnf.log /var/log/dnf5.log; do
+            if has_log "$pkglog"; then
+                echo "  [Source: $pkglog]"
+                log_stream "$pkglog" | \
+                grep -E "(Installed|Updated|Upgrade|Upgraded|Downgrade|Downgraded|Reinstall|Reinstalled|Erase|Erased|Removed): " | \
+                tee >(awk '{
+                    match($0, /(Installed|Updated|Upgrade|Upgraded|Downgrade|Downgraded|Reinstall|Reinstalled|Erase|Erased|Removed): /)
+                    ts=substr($0,1,RSTART-1); sub(/ *(SUBDEBUG|DEBUG|INFO) *$/,"",ts); sub(/ +$/,"",ts)
+                    action=substr($0,RSTART,RLENGTH-2); pkg=substr($0,RSTART+RLENGTH)
+                    printf "\"%s\",\"%s\",\"%s\",\"\"\n", ts, action, pkg
+                }' >> "${CSV_DIR}/package_installs.csv") | tail -n "$REPORT_LIMIT"
+            fi
+        done
     } >> "$REPORT_FILE"
 }
 
@@ -507,7 +555,11 @@ collect_network_logs() {
 
         echo ""
         echo "[ARP Cache]"
-        arp -n 2>/dev/null | awk 'NR>1{printf "  IP=%-18s MAC=%-20s IFACE=%s\n", $1, $3, $5}'
+        if command -v arp &>/dev/null; then
+            arp -n 2>/dev/null | awk 'NR>1{printf "  IP=%-18s MAC=%-20s IFACE=%s\n", $1, $3, $5}'
+        else
+            ip neigh show 2>/dev/null | awk '{print "  "$0}'
+        fi
 
         echo ""
         echo "[DNS Resolver Config]"
@@ -523,9 +575,9 @@ collect_network_logs() {
         echo ""
         echo "[Network-Related Syslog Events]"
         for logfile in /var/log/syslog /var/log/messages; do
-            if [[ -f "$logfile" ]]; then
-                grep -E "dhcp|dns|connect|refused|timeout|reset|NetworkManager|network" "$logfile" 2>/dev/null | \
-                awk '{ts=$1" "$2" "$3; print "  ["ts"]", substr($0,index($0,$5))}' | head -200
+            if has_log "$logfile"; then
+                log_stream "$logfile" | grep -E "dhcp|dns|connect|refused|timeout|reset|NetworkManager|network" | \
+                awk '{ts=$1" "$2" "$3; print "  ["ts"]", substr($0,index($0,$5))}' | tail -n "$REPORT_LIMIT"
                 break
             fi
         done
@@ -539,10 +591,10 @@ collect_audit_logs() {
 
     csv_header "audit_events.csv" "timestamp,type,syscall,uid,pid,exe,key,result"
 
-    if [[ -f /var/log/audit/audit.log ]]; then
+    if has_log /var/log/audit/audit.log; then
         {
             echo "[Auditd — File Access Events]"
-            grep "type=SYSCALL\|type=PATH\|type=EXECVE" /var/log/audit/audit.log 2>/dev/null | \
+            log_stream /var/log/audit/audit.log | grep "type=SYSCALL\|type=PATH\|type=EXECVE" | \
             awk '{
                 ts="?"; type="?"; uid="?"; pid="?"; exe="?"; key="?"; result="?"
                 for(i=1;i<=NF;i++){
@@ -558,11 +610,11 @@ collect_audit_logs() {
                 }
                 printf "[%s] TYPE=%-15s UID=%-5s PID=%-7s EXE=%-30s KEY=%s RESULT=%s\n", ts, type, uid, pid, exe, key, result
                 printf "\"%s\",\"%s\",\"\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n", ts, type, uid, pid, exe, key, result >> "/dev/fd/3"
-            }' 3>> "${CSV_DIR}/audit_events.csv" | head -500
+            }' 3>> "${CSV_DIR}/audit_events.csv" | tail -n "$REPORT_LIMIT"
 
             echo ""
             echo "[Auditd — Login/Logout Events]"
-            grep "type=USER_LOGIN\|type=USER_LOGOUT\|type=USER_AUTH" /var/log/audit/audit.log 2>/dev/null | \
+            log_stream /var/log/audit/audit.log | grep "type=USER_LOGIN\|type=USER_LOGOUT\|type=USER_AUTH" | \
             awk '{
                 ts="?"; result="?"; user="?"
                 for(i=1;i<=NF;i++){
@@ -571,7 +623,7 @@ collect_audit_logs() {
                     if($i ~ /^res=/)  {split($i,a,"="); result=a[2]}
                 }
                 printf "[%s] %-20s USER=%s RESULT=%s\n", ts, $3, user, result
-            }' | head -200
+            }' | tail -n "$REPORT_LIMIT"
         } >> "$REPORT_FILE"
     else
         echo "  auditd not installed or /var/log/audit/audit.log not found." >> "$REPORT_FILE"
@@ -601,7 +653,7 @@ collect_integrity_logs() {
             owner=$(echo "$info" | awk '{print $4}')
             printf "  %-25s %-12s %-12s %s\n" "$mtime" "$perms" "$owner" "$f"
             echo "\"${mtime}\",\"${perms}\",\"${owner}\",\"${f}\"" >> "${CSV_DIR}/recently_modified.csv"
-        done | head -300
+        done
 
         echo ""
         echo "[Hidden Files/Directories in Sensitive Paths]"
@@ -676,16 +728,16 @@ collect_wtmp_logs() {
     csv_header "login_history_wtmp.csv" "user,terminal,source,login_time,logout_time,duration"
     {
         echo "[Full Login History — wtmp (all time)]"
-        last -F -w 2>/dev/null | head -1000 | \
+        last_all last /var/log/wtmp -F -w | \
         awk '{
             user=$1; term=$2; src=$3
             if(NF>=10) login=$4" "$5" "$6" "$7
             printf "  %-15s %-12s %-20s %-30s\n", user, term, src, login
-        }' | tee >(awk '{print "\""$1"\",\""$2"\",\""$3"\",\""$4" "$5"\",\"\",\"\""}' >> "${CSV_DIR}/login_history_wtmp.csv")
+        }' | tee >(awk '{print "\""$1"\",\""$2"\",\""$3"\",\""$4" "$5"\",\"\",\"\""}' >> "${CSV_DIR}/login_history_wtmp.csv") | awk 'NR<=1000'
 
         echo ""
         echo "[Failed Login Attempts — btmp (all time)]"
-        lastb -F 2>/dev/null | head -500 | \
+        last_all lastb /var/log/btmp -F | awk 'NR<=500' | \
         awk '{printf "  %-15s %-12s %-20s %-30s\n", $1, $2, $3, $4" "$5" "$6" "$7}' || \
         echo "  No btmp data (run as root for access)."
 

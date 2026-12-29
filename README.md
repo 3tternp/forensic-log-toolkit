@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | **Author** | Prem Basnet (Astra) |
-| **Version** | 2.0 |
+| **Version** | 2.0 (Linux collector 2.1) |
 | **License** | Internal / Forensic Use |
 | **Platforms** | Linux (Bash) · Windows (PowerShell 5.1+) |
 
@@ -212,7 +212,9 @@ ForensicLogs_<hostname>_<timestamp>/
 Detects the OS installation timestamp using multiple methods in priority order: filesystem root inode birth time, dpkg log first entry, oldest RPM transaction timestamp, `/lost+found` ctime, and oldest entry in `/var/log`. Also collects OS version, kernel version, architecture, and current uptime.
 
 ### Section 2: Authentication & Login Logs
-Sources: `/var/log/auth.log` (Debian/Ubuntu), `/var/log/secure` (RHEL/CentOS)
+Sources: `/var/log/auth.log` (Debian/Ubuntu), `/var/log/secure` (RHEL/CentOS), or the systemd journal if neither exists
+
+The Linux collector reads rotated copies of text logs (`name.1`, `name-YYYYMMDD`, gzip/bzip2/xz/zstd) as far back as the host still keeps them, and rotated `wtmp`/`btmp` files. The TXT report shows the newest lines of each log section.
 
 Parses and structures:
 - All successful interactive and network logons (via `last -F`)
@@ -231,7 +233,7 @@ Sources: filesystem (`find`), `/var/log/ufw.log`, `/var/log/audit/audit.log`, cr
 Enumerates all SUID/SGID binaries system-wide, all world-writable files (excluding `/proc`, `/sys`, `/dev`, `/run`), all cron jobs across system and user crontabs, and all UFW/iptables block events parsed into structured fields (protocol, source IP/port, destination IP/port, interface). AppArmor and SELinux denial events are extracted separately.
 
 ### Section 5: Application Logs
-Sources: Apache/Nginx access and error logs, MySQL/PostgreSQL logs, dpkg/rpm history
+Sources: Apache/Nginx access and error logs, MySQL/PostgreSQL logs, dpkg/rpm history, `yum.log`, `dnf.log`, `dnf.rpm.log`
 
 Web access logs are parsed into IP, method, URI, status code, and user agent fields. Suspicious patterns (path traversal, SQL injection attempts, XSS) are flagged inline. Package installation history is normalized to timestamp, action, package name, and version.
 
