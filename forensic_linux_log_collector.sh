@@ -229,14 +229,27 @@ collect_auth_logs() {
         echo ""
         echo "[Failed Login Attempts]"
         auth_stream | grep -i "failed\|invalid\|authentication failure\|FAILED" 2>/dev/null | \
-        awk '{
-            ts=$1" "$2" "$3; user="unknown"; ip="unknown"
+        awk '
+        function csv(v) { gsub(/"/, "\"\"", v); return "\"" v "\"" }
+        {
+            # ISO 8601 or traditional "Mon DD HH:MM:SS" syslog timestamp
+            ts = ($1 ~ /^[0-9][0-9][0-9][0-9]-/) ? $1 : $1" "$2" "$3
+            user="unknown"; ip="unknown"; method="unknown"; pid=""
             for(i=1;i<=NF;i++){
-                if($i ~ /user=/) {split($i,a,"="); user=a[2]}
-                if($i ~ /from/) ip=$(i+1)
+                if($i ~ /^user=./)  user=substr($i,6)
+                if($i ~ /^rhost=./) ip=substr($i,7)
+                if($i == "from" && i<NF) ip=$(i+1)
             }
+            # sshd: "Failed <method> for [invalid user] <name> from", "Invalid user <name> from"
+            if(match($0, /Failed [^ ]+ for (invalid user )?[^ ]+ from/)) {
+                n=split(substr($0,RSTART,RLENGTH), w, " "); method=w[2]; user=w[n-1]
+            } else if(match($0, /[Ii]nvalid user [^ ]+ from/)) {
+                split(substr($0,RSTART,RLENGTH), w, " "); user=w[3]
+            } else if($0 ~ /authentication failure/) method="pam"
+            if(match($0, /\[[0-9]+\]:/)) pid=substr($0,RSTART+1,RLENGTH-3)
             printf "[%s] User=%-20s IP=%-18s MSG=%s\n", ts, user, ip, $0
-        }' | tee >(awk '{print "\""$2"\",\""$3"\",\""$5"\",\"password\",\"\""}' >> "${CSV_DIR}/auth_failed_logins.csv") | tail -n "$REPORT_LIMIT"
+            print csv(ts)","csv(user)","csv(ip)","csv(method)","csv(pid) >> "/dev/fd/3"
+        }' 3>> "${CSV_DIR}/auth_failed_logins.csv" | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 
     # SSH logins
@@ -645,12 +658,9 @@ collect_integrity_logs() {
     {
         echo "[Files Modified in Last 7 Days (key dirs)]"
         find /etc /bin /sbin /usr/bin /usr/sbin /tmp /var/tmp /dev/shm \
-             -xdev -type f -newer /tmp -mtime -7 2>/dev/null | \
+             -xdev -type f -mtime -7 2>/dev/null | \
         while read -r f; do
-            info=$(stat -c "%y %A %U" "$f" 2>/dev/null)
-            mtime=$(echo "$info" | awk '{print $1, $2}')
-            perms=$(echo "$info" | awk '{print $3}')
-            owner=$(echo "$info" | awk '{print $4}')
+            IFS='|' read -r mtime perms owner < <(stat -c "%y|%A|%U" "$f" 2>/dev/null)
             printf "  %-25s %-12s %-12s %s\n" "$mtime" "$perms" "$owner" "$f"
             echo "\"${mtime}\",\"${perms}\",\"${owner}\",\"${f}\"" >> "${CSV_DIR}/recently_modified.csv"
         done
