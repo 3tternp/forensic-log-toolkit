@@ -131,10 +131,12 @@ Both collectors gather data that is lost at reboot first, before any disk search
 
 | | Linux | Windows |
 |---|---|---|
-| Processes | `/proc`: executable hash, deleted binaries, writable+executable memory, `LD_PRELOAD` | hash, signature, command line, loaded DLLs |
+| Processes | `/proc`: executable hash; flags deleted binaries, writable+executable memory, `LD_PRELOAD`, temporary or hidden locations, shells on network sockets and shells under web or database servers | hash, signature, command line, loaded DLLs |
 | Network | sockets, ARP, routes | TCP/UDP endpoints, DNS cache, ARP, SMB sessions |
 | In-memory logs | `dmesg`, current-boot journal, `/run/log/journal` | list of live ETW trace sessions, DNS cache |
 | Other | kernel modules, taint flag, deleted-but-open files | drivers, named pipes, logon and Kerberos sessions |
+
+On Linux, `audit_commands.csv` rebuilds past command lines from auditd `EXECVE` records, which exist only if an execve audit rule was active. Rootkit-hidden processes need a RAM image to find.
 
 A full RAM image is optional and needs a separately downloaded tool. Run it from your own trusted media:
 
