@@ -19,7 +19,7 @@
 - [Quick Start](#-quick-start)
 - [Output Structure](#-output-structure)
 - [Log Coverage Linux](#-log-coverage-linux)
-- [Log Coverage Windows](#log-coverage--windows)
+- [Log Coverage Windows](#-log-coverage-windows)
 - [CSV Output Reference](#-csv-output-reference)
 - [Chain of Custody](#-chain-of-custody)
 - [Operational Notes](#-operational-notes)
@@ -287,7 +287,7 @@ Complete login history from wtmp (all historical sessions), failed login history
 
 ---
 
-## Log Coverage: Windows
+## 🪟 Log Coverage: Windows
 
 ### Security Event Log
 
