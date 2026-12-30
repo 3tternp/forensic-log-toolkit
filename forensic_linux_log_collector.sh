@@ -199,11 +199,36 @@ collect_volatile() {
     command -v w &>/dev/null && w > "${vdir}/logged_in.txt" 2>/dev/null
 
     # Per-process view straight from /proc
-    csv_header "volatile_processes.csv" "pid,ppid,uid,exe,exe_deleted,exe_sha256,rwx_anon_regions,ld_preload,command_line"
+    csv_header "volatile_processes.csv" "pid,ppid,uid,exe,exe_deleted,exe_sha256,rwx_anon_regions,ld_preload,command_line,review_reasons"
     csv_header "volatile_deleted_open_files.csv" "pid,fd,target"
     local p pid ppid uid exe deleted hash rwx preload cmd fd target flagged=0
+    local path name why anc anc_name depth std
+    # inodes of TCP/UDP sockets, to spot shells wired to the network
+    local inet_inodes
+    inet_inodes=" $(awk 'FNR>1 && $10>0 {printf "%s ", $10}' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null)"
+    local shells='^(sh|bash|dash|zsh|ksh|ash|busybox)$'
+    local interpreters='^(sh|bash|dash|zsh|ksh|ash|busybox|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|nc(\..*)?|ncat|socat)$'
+    local services='^(nginx|apache2|httpd|php-fpm.*|mysqld|mariadbd|postgres|java)$'
+    # First pass: pipes and FIFOs held by network relay tools (mkfifo + nc style)
+    local relays='^(nc(\..*)?|ncat|netcat|socat|openssl|telnet)$' net_pipes=" " q qexe qfd qid qt online
+    for q in /proc/[0-9]*; do
+        qexe=$(readlink "$q/exe" 2>/dev/null); qexe=${qexe% (deleted)}
+        [[ "${qexe##*/}" =~ $relays ]] || continue
+        online=0
+        for qfd in "$q"/fd/*; do
+            qt=$(readlink "$qfd" 2>/dev/null)
+            [[ "$qt" == "socket:["* ]] || continue
+            qt=${qt#socket:[}
+            [[ "$inet_inodes" == *" ${qt%]} "* ]] && { online=1; break; }
+        done
+        (( online )) || continue
+        for std in 0 1 2; do
+            [[ -p "$q/fd/$std" ]] || continue
+            qid=$(stat -Lc '%d:%i' "$q/fd/$std" 2>/dev/null) && net_pipes+="${qid}=${q#/proc/} "
+        done
+    done
     {
-        echo "[Processes needing review: deleted executable, writable+executable anonymous memory, or LD_PRELOAD]"
+        echo "[Processes needing review]"
         for p in /proc/[0-9]*; do
             pid=${p#/proc/}
             [[ "$pid" == "$$" || "$pid" == "$BASHPID" ]] && continue
@@ -216,17 +241,63 @@ collect_volatile() {
             rwx=$(awk '$2 ~ /^rwx/ && ($6 == "" || $6 ~ /^\[heap|^\[stack|memfd:|\/dev\/shm/)' "$p/maps" 2>/dev/null | wc -l)
             preload=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^LD_PRELOAD=//p')
             cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
-            csv_row "$pid" "$ppid" "$uid" "$exe" "$deleted" "$hash" "$rwx" "$preload" "$cmd" >> "${CSV_DIR}/volatile_processes.csv"
-            if [[ $deleted == yes || $rwx -gt 0 || -n $preload ]]; then
+            why=""
+            path=${exe% (deleted)}; name=${path##*/}
+            [[ $deleted == yes ]] && why+="deleted executable; "
+            [[ $rwx -gt 0 ]] && why+="writable+executable memory; "
+            [[ -n $preload ]] && why+="LD_PRELOAD set; "
+            [[ "$path" =~ ^(/tmp|/var/tmp|/dev/shm)/|/\.[^/]+|^/memfd: ]] && why+="runs from a temporary, hidden or memory-only location; "
+            if [[ "$name" =~ $interpreters ]]; then
+                for std in 0 1; do
+                    target=$(readlink "$p/fd/$std" 2>/dev/null)
+                    if [[ "$target" == "socket:["* ]]; then
+                        target=${target#socket:[}; target=${target%]}
+                        if [[ "$inet_inodes" == *" $target "* ]]; then
+                            why+="shell or interpreter with input/output on a network socket (possible reverse shell); "
+                            break
+                        fi
+                    fi
+                done
+            fi
+            if [[ "$name" =~ $shells || "$name" =~ ^(python|perl|ruby|php)[0-9.]*$ ]]; then
+                for std in 0 1; do
+                    [[ -p "$p/fd/$std" ]] || continue
+                    qid=$(stat -Lc '%d:%i' "$p/fd/$std" 2>/dev/null) || continue
+                    if [[ "$net_pipes" == *" ${qid}="* ]]; then
+                        qt=${net_pipes#* ${qid}=}
+                        why+="shell or interpreter piped to a network tool (PID ${qt%% *}, possible reverse shell); "
+                        break
+                    fi
+                done
+            fi
+            if [[ "$name" =~ $shells || "$name" =~ ^(nc(\..*)?|ncat|socat)$ ]]; then
+                anc=$ppid
+                for depth in 1 2 3 4 5; do
+                    [[ -n "$anc" && "$anc" -gt 1 ]] || break
+                    anc_name=$(cat "/proc/$anc/comm" 2>/dev/null)
+                    if [[ "$anc_name" =~ $services ]]; then
+                        why+="shell started under ${anc_name} (PID ${anc}); "
+                        break
+                    fi
+                    anc=$(awk '/^PPid:/{print $2}' "/proc/$anc/status" 2>/dev/null)
+                done
+            fi
+            why=${why%; }
+            csv_row "$pid" "$ppid" "$uid" "$exe" "$deleted" "$hash" "$rwx" "$preload" "$cmd" "$why" >> "${CSV_DIR}/volatile_processes.csv"
+            if [[ -n $why ]]; then
                 flagged=$((flagged+1))
-                echo "  PID=$pid UID=$uid DELETED=$deleted RWX=$rwx PRELOAD=${preload:-none} EXE=$exe CMD=$cmd"
+                echo "  PID=$pid PPID=$ppid UID=$uid EXE=$exe"
+                echo "      WHY: $why"
+                echo "      CMD: $cmd"
             fi
             for fd in "$p"/fd/*; do
                 target=$(readlink "$fd" 2>/dev/null)
                 [[ "$target" == *" (deleted)" ]] && csv_row "$pid" "${fd##*/}" "$target" >> "${CSV_DIR}/volatile_deleted_open_files.csv"
             done
         done
-        echo "  Flagged processes: $flagged (JIT runtimes such as Java or Node can be legitimate)"
+        echo "  Flagged processes: $flagged (review each one: legitimate software can match these checks)"
+        echo ""
+        find_hidden
         echo ""
         echo "[Kernel taint flag (0 = clean)]"
         echo "  $(cat /proc/sys/kernel/tainted 2>/dev/null)"
@@ -236,6 +307,40 @@ collect_volatile() {
         echo ""
         echo "Raw in-memory data: ${vdir}"
     } >> "$REPORT_FILE"
+}
+
+# Cross-view check: a rootkit that filters directory listings still tends to
+# answer a direct lookup by PID or module name
+find_hidden() {
+    local max i tgid listed m found=0
+    csv_header "hidden_objects.csv" "type,id,name,detail"
+    echo "[Hidden processes and kernel modules]"
+    max=$(cat /proc/sys/kernel/pid_max 2>/dev/null || echo 32768)
+    listed=" $(ls /proc 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')"
+    for (( i=2; i<=max; i++ )); do
+        [[ -e /proc/$i/status ]] || continue
+        [[ "$listed" == *" $i "* ]] && continue
+        tgid=$(awk '/^Tgid:/{print $2}' "/proc/$i/status" 2>/dev/null)
+        [[ "$tgid" == "$i" ]] || continue          # threads are never listed
+        # ignore processes that started after the listing was taken
+        ls /proc 2>/dev/null | grep -qx "$i" && continue
+        [[ -e /proc/$i/status ]] || continue
+        m=$(cat "/proc/$i/comm" 2>/dev/null)
+        echo "  HIDDEN PROCESS PID=$i NAME=$m EXE=$(readlink "/proc/$i/exe" 2>/dev/null)"
+        csv_row "process" "$i" "$m" "answers by PID but is missing from the /proc listing" >> "${CSV_DIR}/hidden_objects.csv"
+        found=$((found+1))
+    done
+    # loadable modules have an initstate file in sysfs and a line in /proc/modules
+    for m in /sys/module/*/initstate; do
+        [[ -e "$m" ]] || continue
+        m=${m%/initstate}; m=${m##*/}
+        grep -q "^${m} " /proc/modules 2>/dev/null && continue
+        echo "  HIDDEN KERNEL MODULE: $m"
+        csv_row "kernel_module" "" "$m" "present in /sys/module but missing from /proc/modules" >> "${CSV_DIR}/hidden_objects.csv"
+        found=$((found+1))
+    done
+    echo "  Hidden objects found: $found"
+    echo "  Zero does not rule out a rootkit; analyse a RAM image (--memory-dumper) if one is suspected."
 }
 
 # ─── SYSTEM INSTALLATION DATE ───────────────────────────────────────────────
@@ -774,6 +879,8 @@ collect_audit_logs() {
                 }
                 printf "[%s] %-20s USER=%s RESULT=%s\n", ts, $3, user, result
             }' | tail -n "$REPORT_LIMIT"
+
+            collect_audit_commands
         } >> "$REPORT_FILE"
     else
         echo "  auditd not installed or /var/log/audit/audit.log not found." >> "$REPORT_FILE"
@@ -783,6 +890,54 @@ collect_audit_logs() {
                 ausearch -m USER_LOGIN --interpret 2>/dev/null | head -200 | awk '{print "  "$0}'
             } >> "$REPORT_FILE"
         fi
+    fi
+}
+
+# Command lines of executed programs, rebuilt from auditd EXECVE records
+collect_audit_commands() {
+    csv_header "audit_commands.csv" "timestamp_utc,event_id,auid,uid,ppid,pid,exe,command_line"
+    echo ""
+    echo "[Auditd — Executed Commands (newest entries)]"
+    log_stream /var/log/audit/audit.log | grep -E "^(node=[^ ]+ )?type=(SYSCALL|EXECVE) " | \
+    TZ=UTC awk "$AWK_CSV"'
+    function hexval(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+    # auditd hex-encodes any argument containing spaces or quotes
+    function decode(v,   i,n,out) {
+        if(v ~ /^".*"$/) return substr(v, 2, length(v)-2)
+        if(length(v) % 2 || v !~ /^[0-9A-Fa-f]+$/) return v
+        for(i=1;i<length(v);i+=2) {
+            n = hexval(substr(v,i,1))*16 + hexval(substr(v,i+1,1))
+            out = out ((n<32) ? " " : sprintf("%c", n))
+        }
+        return out
+    }
+    function flush(   when) {
+        if(cmd != "") {
+            when = strftime("%Y-%m-%d %H:%M:%SZ", int(stamp))
+            printf "  [%s] AUID=%s UID=%s PID=%s CMD=%s\n", when, f["auid"], f["uid"], f["pid"], cmd
+            print csv(when)","csv(id)","csv(f["auid"])","csv(f["uid"])","csv(f["ppid"])","csv(f["pid"])","csv(f["exe"])","csv(cmd) >> "/dev/fd/3"
+        }
+        cmd=""; split("", f)
+    }
+    {
+        sub(/\035.*/, "")                 # drop the enriched-format suffix
+        if(!match($0, /audit\([0-9.]+:[0-9]+\)/)) next
+        split(substr($0, RSTART+6, RLENGTH-7), m, ":")
+        if(m[2] != id || m[1] != stamp) { flush(); stamp=m[1]; id=m[2] }
+        exec_record = ($0 ~ /type=EXECVE /)
+        for(i=1;i<=NF;i++) {
+            eq = index($i, "="); if(!eq) continue
+            k = substr($i,1,eq-1); v = substr($i,eq+1)
+            if(exec_record) {
+                if(k ~ /^a[0-9]+(\[[0-9]+\])?$/) cmd = cmd ((cmd=="" || k ~ /\[[1-9]/) ? "" : " ") decode(v)
+            } else if(k ~ /^(auid|uid|ppid|pid|exe)$/) {
+                f[k] = (k=="exe") ? decode(v) : v
+            }
+        }
+    }
+    END { flush() }' 3>> "${CSV_DIR}/audit_commands.csv" | tail -n "$REPORT_LIMIT"
+    if [[ $(wc -l < "${CSV_DIR}/audit_commands.csv") -le 1 ]]; then
+        echo "  No EXECVE records. auditd only records commands when an execve rule is set."
     fi
 }
 
