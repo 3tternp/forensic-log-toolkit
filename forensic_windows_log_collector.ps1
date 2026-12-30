@@ -19,8 +19,16 @@ param(
     [int]   $MaxEventsPerLog = 5000,   # 0 = every event
     [switch]$SkipLargeScans,
     [string]$MemoryDumpTool,      # optional path to WinPmem for a full RAM image
-    [switch]$NoIcons
+    [switch]$NoIcons,
+    [switch]$BrowserArtifacts,    # opt-in: extensions, history, downloads, login metadata
+    [string]$IocFile,             # optional domains / extension IDs, one per line
+    [string]$UsersRoot = "$env:SystemDrive\Users"
 )
+
+if ($IocFile) {
+    if (-not (Test-Path -LiteralPath $IocFile -PathType Leaf)) { Write-Error "Indicator file not found: $IocFile"; exit 2 }
+    $BrowserArtifacts = $true
+}
 
 # StrictMode stays off: one missing property must not abort a whole section
 Set-StrictMode -Off
@@ -51,6 +59,7 @@ function Get-Icon {
     $code = switch -Regex ($Title) {
         "VOLATILE|MEMORY"     { 0x1F9E0; break }
         "INSTALL DATE|INSTALLATION" { 0x1F4C5; break }
+        "BROWSER"             { 0x1F9ED; break }
         "SECURITY|DEFENDER"   { 0x1F6E1; break }
         "NETWORK|RDP"         { 0x1F310; break }
         "USB"                 { 0x1F50C; break }
@@ -968,6 +977,308 @@ function Get-InstalledSoftware {
     }
 }
 
+# --- 15. BROWSER ARTIFACTS (opt-in: -BrowserArtifacts) -----------------------
+# Extensions, history, downloads and saved-login METADATA. Passwords are never
+# read or decrypted. Nothing is looked up online.
+$SqliteSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ForensicSqlite {
+    const string Lib = "winsqlite3";   // ships with Windows 10 / Server 2016+
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_open_v2(byte[] file, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int n, out IntPtr st, IntPtr tail);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_step(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_count(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sqlite3_column_text(IntPtr st, int i);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_bytes(IntPtr st, int i);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+    static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+    public static List<string[]> Query(string file, string sql) {
+        IntPtr db, st = IntPtr.Zero;
+        var rows = new List<string[]>();
+        int rc = sqlite3_open_v2(Z(file), out db, 2, IntPtr.Zero);
+        try {
+            if (rc != 0) throw new Exception("sqlite open error " + rc);
+            rc = sqlite3_prepare_v2(db, Z(sql), -1, out st, IntPtr.Zero);
+            if (rc != 0) throw new Exception("sqlite prepare error " + rc);
+            while ((rc = sqlite3_step(st)) == 100) {
+                var row = new string[sqlite3_column_count(st)];
+                for (int i = 0; i < row.Length; i++) {
+                    IntPtr p = sqlite3_column_text(st, i);
+                    var b = new byte[p == IntPtr.Zero ? 0 : sqlite3_column_bytes(st, i)];
+                    if (b.Length > 0) Marshal.Copy(p, b, 0, b.Length);
+                    row[i] = Encoding.UTF8.GetString(b);
+                }
+                rows.Add(row);
+            }
+            if (rc != 101) throw new Exception("sqlite read error " + rc);
+        } finally {
+            if (st != IntPtr.Zero) sqlite3_finalize(st);
+            sqlite3_close(db);
+        }
+        return rows;
+    }
+}
+'@
+
+# Copy a file the browser may still hold open
+function Copy-Shared {
+    param([string]$Source, [string]$Destination)
+    $in = [IO.File]::Open($Source, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $out = [IO.File]::Create($Destination)
+        try { $in.CopyTo($out) } finally { $out.Dispose() }
+    } finally { $in.Dispose() }
+}
+
+# Run SQL on a private temporary copy; the browser's own file is never opened
+function Read-BrowserDb {
+    param([string]$Path, [string]$Sql, [string]$KeepAs)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        foreach ($suffix in "", "-wal", "-journal") {
+            if (Test-Path -LiteralPath "$Path$suffix") {
+                Copy-Shared "$Path$suffix" (Join-Path $tmp "db$suffix")
+                if ($KeepAs) {
+                    $keep = Join-Path $RawDir "browser"
+                    New-Item -ItemType Directory -Force -Path $keep | Out-Null
+                    Copy-Item -LiteralPath (Join-Path $tmp "db$suffix") -Destination (Join-Path $keep "$KeepAs$suffix")
+                }
+            }
+        }
+        foreach ($row in [ForensicSqlite]::Query((Join-Path $tmp "db"), $Sql)) { , $row }
+    } catch {
+        Add-Content -Path $ReportFile -Value "  [!] could not read ${Path}: $($_.Exception.Message)"
+        Write-Log "Could not read $Path" "WARN"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
+}
+
+function Read-Json {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+            # PS 5.1 rejects empty property names, which browser files can contain
+            $text -replace '([{,])\s*""\s*:', '$1"_empty":' | ConvertFrom-Json
+        } catch {
+            Add-Content -Path $ReportFile -Value "  [!] could not parse ${Path}: $($_.Exception.Message)"
+        }
+    }
+}
+
+function ConvertFrom-Epoch {
+    param($Value, [double]$PerSecond, [double]$Offset = 0)
+    if (-not $Value) { return "" }
+    $seconds = [double]$Value / $PerSecond - $Offset
+    if ($seconds -le 0) { return "" }
+    ([DateTime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)).AddSeconds($seconds).ToString("yyyy-MM-dd HH:mm:ss'Z'")
+}
+function ConvertFrom-WebKit { param($Value) ConvertFrom-Epoch $Value 1000000 11644473600 }
+
+# Page titles and URLs are attacker-controlled: stop spreadsheet formulas
+function Protect-Cell { param($Value) $v = [string]$Value; if ($v -match '^[=+\-@\t\r]') { "'$v" } else { $v } }
+
+function Add-Row {
+    param([string]$Table, $Who, [System.Collections.Specialized.OrderedDictionary]$Fields)
+    $row = [ordered]@{ user = $Who[0]; browser = $Who[1]; profile = $Who[2] }
+    foreach ($key in $Fields.Keys) { $row[$key] = Protect-Cell $Fields[$key] }
+    $script:BrowserRows[$Table].Add([PSCustomObject]$row)
+}
+
+function Add-Flag {
+    param($Who, [string]$Type, [string]$Item, $Reasons, [string]$Time)
+    $why = @($Reasons | Where-Object { $_ })
+    if ($why.Count) { Add-Row "flagged" $Who ([ordered]@{ type = $Type; item = $Item; reason = ($why -join "; "); time_utc = $Time }) }
+}
+
+function Get-UrlReasons {
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or -not $uri.Host) { return }
+    $hostName = $uri.Host.ToLower().Trim('[', ']').TrimEnd('.')
+    $parts = $hostName.Split('.')
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        if ($script:Iocs.Contains(($parts[$i..($parts.Count - 1)] -join '.'))) { "matches indicator list"; break }
+    }
+    if ($uri.IdnHost -match 'xn--') { "punycode (look-alike) domain" }
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($hostName, [ref]$ip) -and
+        $hostName -notmatch '^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd]|fe80)') {
+        "public IP address instead of a domain"
+    }
+}
+
+function Add-Extension {
+    param($Who, $Id, $Name, $Version, $Enabled, $Source, $Installed, $Permissions, [bool]$Sideloaded)
+    $perms = @($Permissions | Where-Object { $_ -is [string] } | Sort-Object -Unique)
+    Add-Row "extensions" $Who ([ordered]@{ id = $Id; name = $Name; version = $Version; enabled = $Enabled
+        source = $Source; installed_utc = $Installed; permissions = ($perms -join " ") })
+    $allSites = @($perms | Where-Object { $_ -in '<all_urls>', '*://*/*', 'http://*/*', 'https://*/*' }).Count
+    $sensitive = @($perms | Where-Object { $_ -in 'cookies', 'webRequest', 'debugger', 'proxy', 'nativeMessaging' }).Count
+    $why = @(
+        if ($script:Iocs.Contains(([string]$Id).ToLower())) { "matches indicator list" }
+        if ($Sideloaded) { "not installed from the browser's store" }
+        if ($allSites -and $sensitive) { "can access all sites plus sensitive APIs" }
+    )
+    Add-Flag $Who "extension" "$Name ($Id)" $why $Installed
+}
+
+function Add-Download {
+    param($Who, $Time, $Url, $Referrer, $Target, $Bytes, $Danger)
+    Add-Row "downloads" $Who ([ordered]@{ start_utc = $Time; source_url = $Url; referrer = $Referrer
+        saved_path = $Target; bytes = $Bytes; danger_type = $Danger })
+    $why = @(
+        Get-UrlReasons $Url
+        Get-UrlReasons $Referrer | ForEach-Object { "referrer $_" }
+        if ($Target -match '\.(exe|msi|scr|bat|cmd|ps1|vbs|js|jse|hta|lnk|iso|img|dll|jar|sh|run|deb|rpm|apk|docm|xlsm)$') { "executable or script file" }
+        if ($Danger -and $Danger -notin '0', '4') { "browser danger warning (type $Danger)" }
+    )
+    Add-Flag $Who "download" "$Target <- $Url" $why $Time
+}
+
+function Add-Login {
+    param($Who, $Site, $User, $Created, $Used, $Times)
+    Add-Row "saved_logins" $Who ([ordered]@{ site = $Site; username = $User; created_utc = $Created; last_used_utc = $Used; times_used = $Times })
+    Add-Flag $Who "saved_login" $Site (Get-UrlReasons $Site) $Used
+}
+
+function Read-ChromiumProfile {
+    param($Who, [string]$Dir, [string]$Tag)
+    $settings = @{}
+    foreach ($file in "Preferences", "Secure Preferences") {
+        $node = (Read-Json (Join-Path $Dir $file)).extensions.settings
+        if ($node) {
+            foreach ($entry in $node.PSObject.Properties) {
+                if (-not $settings[$entry.Name]) { $settings[$entry.Name] = @{} }
+                foreach ($p in $entry.Value.PSObject.Properties) { $settings[$entry.Name][$p.Name] = $p.Value }
+            }
+        }
+    }
+    foreach ($id in $settings.Keys) {
+        $info = $settings[$id]
+        $loc = $info['location']
+        if ($loc -eq 5 -or $id -cnotmatch '^[a-p]{32}$') { continue }   # built-in component
+        $folder = [string]$info['path']
+        if ($folder -and -not [IO.Path]::IsPathRooted($folder)) { $folder = Join-Path (Join-Path $Dir "Extensions") $folder }
+        $man = $info['manifest']
+        if (-not $man -and $folder) { $man = Read-Json (Join-Path $folder "manifest.json") }
+        if (-not $man) { continue }
+        $name = [string]$man.name
+        if ($name -match '^__MSG_(.+)__$' -and $folder) {
+            $key = $Matches[1]
+            $locale = if ($man.default_locale) { $man.default_locale } else { "en" }
+            $msg = (Read-Json (Join-Path $folder "_locales\$locale\messages.json")).$key.message
+            if ($msg) { $name = $msg }
+        }
+        $source = switch ($loc) { 1 {"installed"} 4 {"unpacked"} 8 {"command line"} 10 {"policy"} default {"external ($loc)"} }
+        if ($info['from_webstore']) { $source += ", web store" }
+        $sideloaded = $loc -in 4, 8 -or ($loc -ne 10 -and $info['from_webstore'] -eq $false)
+        $perms = @($man.permissions) + @($man.host_permissions) + @($man.content_scripts | ForEach-Object { $_.matches })
+        $enabled = if ($info['state'] -eq 0 -or @($info['disable_reasons'] | Where-Object { $_ }).Count) { "no" } else { "yes" }
+        $time = if ($info['first_install_time']) { $info['first_install_time'] } else { $info['install_time'] }
+        Add-Extension $Who $id $name $man.version $enabled $source (ConvertFrom-WebKit $time) $perms $sideloaded
+    }
+
+    $history = Join-Path $Dir "History"
+    Read-BrowserDb $history "SELECT v.visit_time, u.url, u.title, u.visit_count FROM visits v JOIN urls u ON u.id = v.url ORDER BY v.visit_time" "${Tag}_History" |
+        ForEach-Object {
+            $when = ConvertFrom-WebKit $_[0]
+            Add-Row "history" $Who ([ordered]@{ visit_utc = $when; url = $_[1]; title = $_[2]; visit_count = $_[3] })
+            Add-Flag $Who "visit" $_[1] (Get-UrlReasons $_[1]) $when
+        }
+    Read-BrowserDb $history "SELECT d.start_time, (SELECT c.url FROM downloads_url_chains c WHERE c.id = d.id ORDER BY c.chain_index DESC LIMIT 1), d.referrer, d.target_path, d.total_bytes, d.danger_type FROM downloads d ORDER BY d.start_time" |
+        ForEach-Object { Add-Download $Who (ConvertFrom-WebKit $_[0]) $_[1] $_[2] $_[3] $_[4] $_[5] }
+    # password_value is deliberately not selected
+    foreach ($db in "Login Data", "Login Data For Account") {
+        Read-BrowserDb (Join-Path $Dir $db) "SELECT origin_url, username_value, date_created, date_last_used, times_used FROM logins WHERE blacklisted_by_user = 0" |
+            ForEach-Object { Add-Login $Who $_[0] $_[1] (ConvertFrom-WebKit $_[2]) (ConvertFrom-WebKit $_[3]) $_[4] }
+    }
+}
+
+function Read-FirefoxProfile {
+    param($Who, [string]$Dir, [string]$Tag)
+    foreach ($a in (Read-Json (Join-Path $Dir "extensions.json")).addons) {
+        if ($a.type -ne "extension" -or $a.location -like "app-builtin*" -or $a.location -like "app-system*") { continue }
+        $perms = @($a.userPermissions.permissions) + @($a.userPermissions.origins)
+        $enabled = if ($a.active) { "yes" } else { "no" }
+        $unsigned = $null -ne $a.signedState -and $a.signedState -le 0
+        Add-Extension $Who $a.id $a.defaultLocale.name $a.version $enabled "$($a.location) $($a.sourceURI)" (ConvertFrom-Epoch $a.installDate 1000) $perms $unsigned
+    }
+    $places = Join-Path $Dir "places.sqlite"
+    Read-BrowserDb $places "SELECT v.visit_date, p.url, p.title, p.visit_count FROM moz_historyvisits v JOIN moz_places p ON p.id = v.place_id ORDER BY v.visit_date" "${Tag}_places.sqlite" |
+        ForEach-Object {
+            $when = ConvertFrom-Epoch $_[0] 1000000
+            Add-Row "history" $Who ([ordered]@{ visit_utc = $when; url = $_[1]; title = $_[2]; visit_count = $_[3] })
+            Add-Flag $Who "visit" $_[1] (Get-UrlReasons $_[1]) $when
+        }
+    Read-BrowserDb $places "SELECT a.dateAdded, p.url, a.content FROM moz_annos a JOIN moz_anno_attributes n ON n.id = a.anno_attribute_id JOIN moz_places p ON p.id = a.place_id WHERE n.name = 'downloads/destinationFileURI'" |
+        ForEach-Object { Add-Download $Who (ConvertFrom-Epoch $_[0] 1000000) $_[1] "" $_[2] "" "" }
+    foreach ($e in (Read-Json (Join-Path $Dir "logins.json")).logins) {
+        Add-Login $Who $e.hostname "(encrypted by Firefox)" (ConvertFrom-Epoch $e.timeCreated 1000) (ConvertFrom-Epoch $e.timeLastUsed 1000) $e.timesUsed
+    }
+}
+
+function Get-BrowserArtifacts {
+    if (-not $BrowserArtifacts) { return }
+    Write-Section "15. BROWSER ARTIFACTS"
+    if (-not ("ForensicSqlite" -as [type])) {
+        try { Add-Type -TypeDefinition $SqliteSource -ErrorAction Stop }
+        catch { Write-Log "SQLite support failed to load: history and logins will be missing" "ERROR" }
+    }
+    $script:Iocs = New-Object 'System.Collections.Generic.HashSet[string]'
+    if ($IocFile) {
+        Get-Content -LiteralPath $IocFile | ForEach-Object { $_.Trim().ToLower() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { [void]$script:Iocs.Add($_) }
+    }
+    $script:BrowserRows = @{}
+    foreach ($name in "extensions", "history", "downloads", "saved_logins", "flagged") {
+        $script:BrowserRows[$name] = New-Object 'System.Collections.Generic.List[object]'
+    }
+
+    $roots = @{
+        "Chrome" = "AppData\Local\Google\Chrome\User Data"
+        "Edge"   = "AppData\Local\Microsoft\Edge\User Data"
+        "Brave"  = "AppData\Local\BraveSoftware\Brave-Browser\User Data"
+        "Firefox" = "AppData\Roaming\Mozilla\Firefox\Profiles"
+    }
+    $count = 0
+    foreach ($userDir in Get-ChildItem -LiteralPath $UsersRoot -Directory -Force) {
+        foreach ($browser in $roots.Keys) {
+            $root = Join-Path $userDir.FullName $roots[$browser]
+            if (-not (Test-Path -LiteralPath $root)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -Force) {
+                $markers = if ($browser -eq "Firefox") { "places.sqlite", "extensions.json" } else { "Preferences", "History" }
+                if (-not ($markers | Where-Object { Test-Path -LiteralPath (Join-Path $dir.FullName $_) })) { continue }
+                $count++
+                $who = @($userDir.Name, $browser, $dir.Name)
+                $tag = ("$($userDir.Name)_${browser}_$($dir.Name)_$count") -replace '[^\w.\-]', '_'
+                try {
+                    if ($browser -eq "Firefox") { Read-FirefoxProfile $who $dir.FullName $tag }
+                    else { Read-ChromiumProfile $who $dir.FullName $tag }
+                } catch {
+                    Add-Content -Path $ReportFile -Value "  [!] $($who -join ' '): $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+
+    Add-Content -Path $ReportFile -Value "`nBrowser profiles found: $count | Indicators loaded: $($script:Iocs.Count)"
+    foreach ($name in "extensions", "history", "downloads", "saved_logins", "flagged") {
+        Save-Table $script:BrowserRows[$name].ToArray() "15_browser_$name.csv" "Browser $name"
+    }
+    Add-Content -Path $ReportFile -Value "`nFlagged items need analyst review; a flag alone does not prove malice."
+    $script:BrowserRows["flagged"] | Select-Object -Last 200 | ForEach-Object {
+        Add-Content -Path $ReportFile -Value "  [FLAG] $($_.user)/$($_.browser)/$($_.profile) $($_.type): $($_.item) -- $($_.reason) $($_.time_utc)"
+    }
+}
+
 # --- SUMMARY REPORT ---------------------------------------------------------
 function Write-Summary {
     Write-Section "COLLECTION SUMMARY"
@@ -1125,6 +1436,7 @@ Get-USBLogs
 Get-UserAccountInfo
 Get-ProcessServiceSnapshot
 Get-InstalledSoftware
+Get-BrowserArtifacts
 Write-Summary
 
 Write-Host ""

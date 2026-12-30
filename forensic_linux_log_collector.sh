@@ -15,6 +15,8 @@ umask 077          # evidence is readable by the collecting user only
 
 MEMORY_DUMPER=""   # optional path to AVML for a full RAM image
 USE_ICONS=1
+BROWSER_ARTIFACTS=0   # opt-in: personal data
+IOC_FILE=""           # optional domains / extension IDs, one per line
 [[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]] || USE_ICONS=0
 
 # ─── CONFIGURATION ──────────────────────────────────────────────────────────
@@ -54,7 +56,7 @@ section_icon() {
         *Security*)          echo "🛡️" ;;  *Application*) echo "📦" ;;
         *Network*)           echo "🌐" ;;  *Audit*)    echo "📋" ;;
         *Integrity*)         echo "🔍" ;;  *Process*)  echo "🧩" ;;
-        *Login*)             echo "👤" ;;  *Summary*)  echo "📊" ;;
+        *Browser*)           echo "🧭" ;;  *Login*)    echo "👤" ;;  *Summary*)  echo "📊" ;;
         *)                   echo "📁" ;;
     esac
 }
@@ -900,6 +902,276 @@ collect_wtmp_logs() {
     } >> "$REPORT_FILE"
 }
 
+# ─── 11. BROWSER ARTIFACTS (opt-in: --browser-artifacts) ────────────────────
+# Extensions, history, downloads and saved-login METADATA. Passwords are never
+# read or decrypted. Nothing is looked up online.
+collect_browser_artifacts() {
+    (( BROWSER_ARTIFACTS )) || return 0
+    log_section "11. Browser Artifacts"
+    section_header "11. BROWSER ARTIFACTS"
+    if ! command -v python3 &>/dev/null; then
+        log_warn "python3 not found — browser artifacts not collected"
+        echo "  NOT COLLECTED: python3 not found" >> "$REPORT_FILE"
+        return 0
+    fi
+    python3 -I - "$CSV_DIR" "${RAW_DIR}/browser" "$IOC_FILE" >> "$REPORT_FILE" <<'PYEOF' || log_warn "Browser collection ended with errors"
+import csv, glob, ipaddress, json, os, pwd, re, shutil, sqlite3, sys, tempfile
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+csv_dir, raw_dir, ioc_file = sys.argv[1:4]
+iocs = set()
+if ioc_file:
+    with open(ioc_file, encoding="utf-8-sig", errors="replace") as fh:
+        iocs = {l.strip().lower() for l in fh if l.strip() and not l.startswith("#")}
+
+BASE = ["user", "browser", "profile"]
+TABLES = {
+    "extensions": ["id", "name", "version", "enabled", "source", "installed_utc", "permissions"],
+    "history": ["visit_utc", "url", "title", "visit_count"],
+    "downloads": ["start_utc", "source_url", "referrer", "saved_path", "bytes", "danger_type"],
+    "saved_logins": ["site", "username", "created_utc", "last_used_utc", "times_used"],
+    "flagged": ["type", "item", "reason", "time_utc"],
+}
+counts = dict.fromkeys(TABLES, 0)
+writers, handles = {}, []
+for name, cols in TABLES.items():
+    fh = open(os.path.join(csv_dir, "browser_%s.csv" % name), "w", newline="", encoding="utf-8", errors="replace")
+    handles.append(fh)
+    writers[name] = csv.writer(fh, quoting=csv.QUOTE_ALL)
+    writers[name].writerow(BASE + cols)
+
+def safe(v):
+    v = "" if v is None else str(v)
+    # page titles and URLs are attacker-controlled: stop spreadsheet formulas
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+def add(table, who, *vals):
+    writers[table].writerow([safe(v) for v in list(who) + list(vals)])
+    counts[table] += 1
+
+def flag(who, kind, item, reasons, when=""):
+    if reasons:
+        add("flagged", who, kind, item, "; ".join(reasons), when)
+
+def url_reasons(url):
+    out = []
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return out
+    if not host:
+        return out
+    parts = host.split(".")
+    if any(".".join(parts[i:]) in iocs for i in range(len(parts))):
+        out.append("matches indicator list")
+    if "xn--" in host:
+        out.append("punycode (look-alike) domain")
+    try:
+        if ipaddress.ip_address(host).is_global:
+            out.append("public IP address instead of a domain")
+    except ValueError:
+        pass
+    return out
+
+RISKY_FILE = re.compile(r"\.(exe|msi|scr|bat|cmd|ps1|vbs|js|jse|hta|lnk|iso|img|dll|jar|sh|run|deb|rpm|apk|docm|xlsm)$", re.I)
+ALL_SITES = {"<all_urls>", "*://*/*", "http://*/*", "https://*/*"}
+
+def utc(seconds):
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") if seconds > 0 else ""
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+def webkit(v):
+    try:
+        return utc(int(v) / 1e6 - 11644473600) if int(v) else ""
+    except (TypeError, ValueError):
+        return ""
+
+def regular(path):
+    # never follow a link planted in a user's profile while running as root
+    return os.path.isfile(path) and not os.path.islink(path)
+
+def load_json(path):
+    if not regular(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+def query(path, sql, keep_as=None):
+    """Run SQL on a private copy; the browser's own file is never opened."""
+    if not regular(path):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "db")
+        try:
+            for suffix in ("", "-wal", "-journal"):
+                if regular(path + suffix):
+                    shutil.copyfile(path + suffix, copy + suffix)
+                    if keep_as:
+                        os.makedirs(raw_dir, exist_ok=True)
+                        shutil.copy2(path + suffix, os.path.join(raw_dir, keep_as + suffix))
+            con = sqlite3.connect(copy)
+            con.text_factory = lambda b: b.decode("utf-8", "replace")
+            try:
+                yield from con.execute(sql)
+            finally:
+                con.close()
+        except (OSError, sqlite3.Error) as err:
+            print("  [!] could not read %s: %s" % (path, err))
+
+def extension(who, ext_id, name, version, enabled, source, installed, perms, sideloaded):
+    perms = sorted({str(p) for p in perms if isinstance(p, str)})
+    add("extensions", who, ext_id, name, version, enabled, source, installed, " ".join(perms))
+    reasons = []
+    if ext_id.lower() in iocs:
+        reasons.append("matches indicator list")
+    if sideloaded:
+        reasons.append("not installed from the browser's store")
+    if ALL_SITES & set(perms) and {"cookies", "webRequest", "debugger", "proxy", "nativeMessaging"} & set(perms):
+        reasons.append("can access all sites plus sensitive APIs")
+    flag(who, "extension", "%s (%s)" % (name, ext_id), reasons, installed)
+
+def download(who, when, url, referrer, target, size, danger):
+    add("downloads", who, when, url, referrer, target, size, danger)
+    reasons = url_reasons(url) + ["referrer " + r for r in url_reasons(referrer or "")]
+    if RISKY_FILE.search(target or ""):
+        reasons.append("executable or script file")
+    if danger not in ("", 0, 4):
+        reasons.append("browser danger warning (type %s)" % danger)
+    flag(who, "download", "%s <- %s" % (target, url), reasons, when)
+
+def visit(who, when, url, title, count):
+    add("history", who, when, url, title, count)
+    flag(who, "visit", url, url_reasons(url), when)
+
+def login(who, site, user, created, used, times):
+    add("saved_logins", who, site, user, created, used, times)
+    flag(who, "saved_login", site, url_reasons(site or ""), used)
+
+def chromium(who, prof, tag):
+    settings = {}
+    for fname in ("Preferences", "Secure Preferences"):
+        data = load_json(os.path.join(prof, fname)).get("extensions", {}).get("settings", {})
+        for ext_id, info in data.items():
+            settings.setdefault(ext_id, {}).update(info)
+    for ext_id, info in settings.items():
+        if info.get("location") == 5 or not re.fullmatch("[a-p]{32}", ext_id):
+            continue  # built-in component
+        man = info.get("manifest") or {}
+        folder = info.get("path", "")
+        folder = folder if os.path.isabs(folder) else os.path.join(prof, "Extensions", folder)
+        if not man and folder:
+            man = load_json(os.path.join(folder, "manifest.json"))
+        if not man:
+            continue
+        name = man.get("name", "")
+        if name.startswith("__MSG_"):
+            msgs = load_json(os.path.join(folder, "_locales", os.path.basename(man.get("default_locale", "en")), "messages.json"))
+            key = name[6:-2].lower()
+            name = next((v.get("message", name) for k, v in msgs.items() if k.lower() == key), name)
+        loc = info.get("location")
+        source = {1: "installed", 4: "unpacked", 8: "command line", 10: "policy"}.get(loc, "external (%s)" % loc)
+        if info.get("from_webstore"):
+            source += ", web store"
+        sideloaded = loc in (4, 8) or (loc != 10 and info.get("from_webstore") is False)
+        perms = list(man.get("permissions", [])) + list(man.get("host_permissions", []))
+        for script in man.get("content_scripts", []):
+            perms += script.get("matches", [])
+        enabled = "no" if info.get("state") == 0 or info.get("disable_reasons") else "yes"
+        extension(who, ext_id, name, man.get("version", ""), enabled, source,
+                  webkit(info.get("first_install_time") or info.get("install_time")), perms, sideloaded)
+
+    history = os.path.join(prof, "History")
+    for t, url, title, n in query(history, "SELECT v.visit_time, u.url, u.title, u.visit_count FROM visits v "
+                                  "JOIN urls u ON u.id = v.url ORDER BY v.visit_time", tag + "_History"):
+        visit(who, webkit(t), url, title, n)
+    for t, url, ref, target, size, danger in query(history,
+            "SELECT d.start_time, (SELECT c.url FROM downloads_url_chains c WHERE c.id = d.id "
+            "ORDER BY c.chain_index DESC LIMIT 1), d.referrer, d.target_path, d.total_bytes, d.danger_type "
+            "FROM downloads d ORDER BY d.start_time"):
+        download(who, webkit(t), url or "", ref, target, size, danger)
+    # password_value is deliberately not selected
+    for db in ("Login Data", "Login Data For Account"):
+        for site, user, created, used, times in query(os.path.join(prof, db),
+                "SELECT origin_url, username_value, date_created, date_last_used, times_used "
+                "FROM logins WHERE blacklisted_by_user = 0"):
+            login(who, site, user, webkit(created), webkit(used), times)
+
+def firefox(who, prof, tag):
+    for a in load_json(os.path.join(prof, "extensions.json")).get("addons", []):
+        loc = a.get("location", "")
+        if a.get("type") != "extension" or loc.startswith("app-builtin") or loc.startswith("app-system"):
+            continue
+        perms = a.get("userPermissions") or {}
+        signed = a.get("signedState")
+        extension(who, a.get("id", ""), (a.get("defaultLocale") or {}).get("name", ""), a.get("version", ""),
+                  "yes" if a.get("active") else "no", "%s %s" % (loc, a.get("sourceURI") or ""),
+                  utc((a.get("installDate") or 0) / 1000), perms.get("permissions", []) + perms.get("origins", []),
+                  signed is not None and signed <= 0)
+
+    places = os.path.join(prof, "places.sqlite")
+    for t, url, title, n in query(places, "SELECT v.visit_date, p.url, p.title, p.visit_count FROM moz_historyvisits v "
+                                  "JOIN moz_places p ON p.id = v.place_id ORDER BY v.visit_date", tag + "_places.sqlite"):
+        visit(who, utc((t or 0) / 1e6), url, title, n)
+    for t, url, target in query(places, "SELECT a.dateAdded, p.url, a.content FROM moz_annos a "
+            "JOIN moz_anno_attributes n ON n.id = a.anno_attribute_id JOIN moz_places p ON p.id = a.place_id "
+            "WHERE n.name = 'downloads/destinationFileURI'"):
+        download(who, utc((t or 0) / 1e6), url, "", target, "", "")
+    for e in load_json(os.path.join(prof, "logins.json")).get("logins", []):
+        login(who, e.get("hostname", ""), "(encrypted by Firefox)", utc((e.get("timeCreated") or 0) / 1000),
+              utc((e.get("timeLastUsed") or 0) / 1000), e.get("timesUsed", ""))
+
+CHROMIUM = {
+    "Chrome": [".config/google-chrome", ".var/app/com.google.Chrome/config/google-chrome"],
+    "Chromium": [".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"],
+    "Edge": [".config/microsoft-edge"],
+    "Brave": [".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"],
+}
+FIREFOX = [".mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"]
+
+homes = {}
+for p in pwd.getpwall():
+    if p.pw_dir != "/" and os.path.isdir(p.pw_dir):
+        homes.setdefault(p.pw_dir, p.pw_name)
+for d in glob.glob("/home/*"):
+    homes.setdefault(d, os.path.basename(d))
+
+profiles = 0
+for home, user in sorted(homes.items()):
+    found = [(b, root, chromium, ("Preferences", "History")) for b, roots in CHROMIUM.items() for root in roots]
+    found += [("Firefox", root, firefox, ("places.sqlite", "extensions.json")) for root in FIREFOX]
+    for browser, root, handler, markers in found:
+        for prof in sorted(glob.glob(os.path.join(glob.escape(home), root, "*"))):
+            if os.path.islink(prof) or not any(regular(os.path.join(prof, m)) for m in markers):
+                continue
+            profiles += 1
+            who = (user, browser, os.path.basename(prof))
+            tag = re.sub(r"[^\w.-]", "_", "_".join(who) + "_%d" % profiles)
+            try:
+                handler(who, prof, tag)
+            except Exception as err:  # one damaged profile must not stop the rest
+                print("  [!] %s %s %s: %s" % (who + (err,)))
+
+for fh in handles:
+    fh.close()
+print("  Browser profiles found : %d" % profiles)
+print("  Indicators loaded      : %d" % len(iocs))
+for name in TABLES:
+    print("  %-22s : %d rows -> browser_%s.csv" % (name, counts[name], name))
+print("\n  Flagged items need analyst review; a flag alone does not prove malice.")
+with open(os.path.join(csv_dir, "browser_flagged.csv"), encoding="utf-8") as fh:
+    rows = list(csv.reader(fh))[1:]
+for r in rows[-200:]:
+    print("  [FLAG] %s/%s/%s %s: %s -- %s %s" % tuple(r))
+PYEOF
+    log_info "Browser artifacts: ${CSV_DIR}/browser_*.csv"
+}
+
 # ─── SUMMARY GENERATION ─────────────────────────────────────────────────────
 generate_summary() {
     log_section "Generating Summary"
@@ -934,7 +1206,7 @@ EOF
 
 # ─── MAIN ───────────────────────────────────────────────────────────────────
 usage() {
-    echo "Usage: sudo $0 [--memory-dumper /path/to/avml] [--no-icons]"
+    echo "Usage: sudo $0 [--memory-dumper /path/to/avml] [--browser-artifacts] [--ioc-file FILE] [--no-icons]"
 }
 
 hash_evidence() {
@@ -949,6 +1221,11 @@ main() {
                 MEMORY_DUMPER="${2:-}"
                 [[ -x "$MEMORY_DUMPER" ]] || { echo "Memory dumper is not executable: ${MEMORY_DUMPER}" >&2; exit 2; }
                 shift 2 ;;
+            --browser-artifacts) BROWSER_ARTIFACTS=1; shift ;;
+            --ioc-file)
+                IOC_FILE="${2:-}"
+                [[ -r "$IOC_FILE" ]] || { echo "Indicator file not readable: ${IOC_FILE}" >&2; exit 2; }
+                IOC_FILE=$(readlink -f "$IOC_FILE"); BROWSER_ARTIFACTS=1; shift 2 ;;
             --no-icons) USE_ICONS=0; shift ;;
             -h|--help)  usage; exit 0 ;;
             *)          usage >&2; exit 2 ;;
@@ -974,6 +1251,7 @@ main() {
     collect_integrity_logs
     collect_process_logs
     collect_wtmp_logs
+    collect_browser_artifacts
     generate_summary
 
     echo ""

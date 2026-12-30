@@ -148,6 +148,28 @@ sudo ./forensic_linux_log_collector.sh --memory-dumper /media/usb/avml
 
 A memory image holds passwords and keys. Store it encrypted.
 
+## 🧭 Browser Artifacts (opt-in)
+
+Covers Chrome, Edge, Brave and Firefox (and Chromium on Linux). Off by default because this is personal data: make sure your written authorization covers it.
+
+```bash
+sudo ./forensic_linux_log_collector.sh --browser-artifacts --ioc-file indicators.txt
+```
+
+```powershell
+.\forensic_windows_log_collector.ps1 -BrowserArtifacts -IocFile .\indicators.txt
+```
+
+| CSV | Contents |
+|---|---|
+| `browser_extensions` | ID, name, version, enabled, source, install time, permissions |
+| `browser_history` | visit time (UTC), URL, title, visit count |
+| `browser_downloads` | time, source URL, referring page, saved path, browser danger type |
+| `browser_saved_logins` | site, username, created, last used. **Passwords are never read or decrypted.** Firefox usernames are encrypted and not shown |
+| `browser_flagged` | items to review: indicator matches, sideloaded or broad-permission extensions, risky downloads, punycode and IP-address URLs |
+
+The indicator file holds one domain or extension ID per line (`#` for comments). Nothing is looked up online, so without it only the trait-based flags appear. A flag does not prove something is malicious, and an empty list does not prove the host is clean. Deleted and private-browsing history generally does not appear. Windows file names are prefixed `15_`. Linux needs `python3`.
+
 ## 📂 Output Structure
 
 ### Linux Output
