@@ -131,7 +131,7 @@ Both collectors gather data that is lost at reboot first, before any disk search
 
 | | Linux | Windows |
 |---|---|---|
-| Processes | `/proc`: executable hash; flags deleted binaries, writable+executable memory, `LD_PRELOAD`, temporary or hidden locations, shells on network sockets and shells under web or database servers | hash, signature, command line, loaded DLLs |
+| Processes | `/proc`: executable hash; flags deleted binaries, writable+executable memory, `LD_PRELOAD`, temporary or hidden locations, shells on network sockets or piped to `nc`/`socat`/`openssl` (including `mkfifo`), shells under web or database servers, hidden processes and kernel modules | hash, signature, command line, loaded DLLs |
 | Network | sockets, ARP, routes | TCP/UDP endpoints, DNS cache, ARP, SMB sessions |
 | In-memory logs | `dmesg`, current-boot journal, `/run/log/journal` | list of live ETW trace sessions, DNS cache |
 | Other | kernel modules, taint flag, deleted-but-open files | drivers, named pipes, logon and Kerberos sessions |
@@ -171,6 +171,20 @@ sudo ./forensic_linux_log_collector.sh --browser-artifacts --ioc-file indicators
 | `browser_flagged` | items to review: indicator matches, sideloaded or broad-permission extensions, risky downloads, punycode and IP-address URLs |
 
 The indicator file holds one domain or extension ID per line (`#` for comments). Nothing is looked up online, so without it only the trait-based flags appear. A flag does not prove something is malicious, and an empty list does not prove the host is clean. Deleted and private-browsing history generally does not appear. Windows file names are prefixed `15_`. Linux needs `python3`.
+
+## 🛎️ Prepare a Host Before an Incident (Linux)
+
+`audit_commands.csv` is only filled if auditd was already logging program execution. `enable_exec_auditing.sh` sets that up permanently. It **changes the system**, so run it on healthy hosts in advance, never on a machine you are about to collect evidence from.
+
+```bash
+sudo ./enable_exec_auditing.sh
+```
+
+```bash
+sudo ./enable_exec_auditing.sh --remove
+```
+
+It needs auditd installed (`dnf install audit` or `apt install auditd`). Logging every execution produces a lot of data, so check your audit log size and rotation settings. Command lines can contain passwords typed as arguments.
 
 ## 📂 Output Structure
 

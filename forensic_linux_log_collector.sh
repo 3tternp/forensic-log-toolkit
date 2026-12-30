@@ -209,6 +209,24 @@ collect_volatile() {
     local shells='^(sh|bash|dash|zsh|ksh|ash|busybox)$'
     local interpreters='^(sh|bash|dash|zsh|ksh|ash|busybox|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|nc(\..*)?|ncat|socat)$'
     local services='^(nginx|apache2|httpd|php-fpm.*|mysqld|mariadbd|postgres|java)$'
+    # First pass: pipes and FIFOs held by network relay tools (mkfifo + nc style)
+    local relays='^(nc(\..*)?|ncat|netcat|socat|openssl|telnet)$' net_pipes=" " q qexe qfd qid qt online
+    for q in /proc/[0-9]*; do
+        qexe=$(readlink "$q/exe" 2>/dev/null); qexe=${qexe% (deleted)}
+        [[ "${qexe##*/}" =~ $relays ]] || continue
+        online=0
+        for qfd in "$q"/fd/*; do
+            qt=$(readlink "$qfd" 2>/dev/null)
+            [[ "$qt" == "socket:["* ]] || continue
+            qt=${qt#socket:[}
+            [[ "$inet_inodes" == *" ${qt%]} "* ]] && { online=1; break; }
+        done
+        (( online )) || continue
+        for std in 0 1 2; do
+            [[ -p "$q/fd/$std" ]] || continue
+            qid=$(stat -Lc '%d:%i' "$q/fd/$std" 2>/dev/null) && net_pipes+="${qid}=${q#/proc/} "
+        done
+    done
     {
         echo "[Processes needing review]"
         for p in /proc/[0-9]*; do
@@ -241,6 +259,17 @@ collect_volatile() {
                     fi
                 done
             fi
+            if [[ "$name" =~ $shells || "$name" =~ ^(python|perl|ruby|php)[0-9.]*$ ]]; then
+                for std in 0 1; do
+                    [[ -p "$p/fd/$std" ]] || continue
+                    qid=$(stat -Lc '%d:%i' "$p/fd/$std" 2>/dev/null) || continue
+                    if [[ "$net_pipes" == *" ${qid}="* ]]; then
+                        qt=${net_pipes#* ${qid}=}
+                        why+="shell or interpreter piped to a network tool (PID ${qt%% *}, possible reverse shell); "
+                        break
+                    fi
+                done
+            fi
             if [[ "$name" =~ $shells || "$name" =~ ^(nc(\..*)?|ncat|socat)$ ]]; then
                 anc=$ppid
                 for depth in 1 2 3 4 5; do
@@ -268,6 +297,8 @@ collect_volatile() {
         done
         echo "  Flagged processes: $flagged (review each one: legitimate software can match these checks)"
         echo ""
+        find_hidden
+        echo ""
         echo "[Kernel taint flag (0 = clean)]"
         echo "  $(cat /proc/sys/kernel/tainted 2>/dev/null)"
         echo ""
@@ -276,6 +307,40 @@ collect_volatile() {
         echo ""
         echo "Raw in-memory data: ${vdir}"
     } >> "$REPORT_FILE"
+}
+
+# Cross-view check: a rootkit that filters directory listings still tends to
+# answer a direct lookup by PID or module name
+find_hidden() {
+    local max i tgid listed m found=0
+    csv_header "hidden_objects.csv" "type,id,name,detail"
+    echo "[Hidden processes and kernel modules]"
+    max=$(cat /proc/sys/kernel/pid_max 2>/dev/null || echo 32768)
+    listed=" $(ls /proc 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')"
+    for (( i=2; i<=max; i++ )); do
+        [[ -e /proc/$i/status ]] || continue
+        [[ "$listed" == *" $i "* ]] && continue
+        tgid=$(awk '/^Tgid:/{print $2}' "/proc/$i/status" 2>/dev/null)
+        [[ "$tgid" == "$i" ]] || continue          # threads are never listed
+        # ignore processes that started after the listing was taken
+        ls /proc 2>/dev/null | grep -qx "$i" && continue
+        [[ -e /proc/$i/status ]] || continue
+        m=$(cat "/proc/$i/comm" 2>/dev/null)
+        echo "  HIDDEN PROCESS PID=$i NAME=$m EXE=$(readlink "/proc/$i/exe" 2>/dev/null)"
+        csv_row "process" "$i" "$m" "answers by PID but is missing from the /proc listing" >> "${CSV_DIR}/hidden_objects.csv"
+        found=$((found+1))
+    done
+    # loadable modules have an initstate file in sysfs and a line in /proc/modules
+    for m in /sys/module/*/initstate; do
+        [[ -e "$m" ]] || continue
+        m=${m%/initstate}; m=${m##*/}
+        grep -q "^${m} " /proc/modules 2>/dev/null && continue
+        echo "  HIDDEN KERNEL MODULE: $m"
+        csv_row "kernel_module" "" "$m" "present in /sys/module but missing from /proc/modules" >> "${CSV_DIR}/hidden_objects.csv"
+        found=$((found+1))
+    done
+    echo "  Hidden objects found: $found"
+    echo "  Zero does not rule out a rootkit; analyse a RAM image (--memory-dumper) if one is suspected."
 }
 
 # ─── SYSTEM INSTALLATION DATE ───────────────────────────────────────────────
