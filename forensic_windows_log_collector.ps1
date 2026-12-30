@@ -10,17 +10,28 @@
 .AUTHOR
     Prem Basnet (Astra) | Vairav Technology Security Pvt. Ltd.
 .VERSION
-    2.0
+    3.0
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputPath    = "$env:USERPROFILE\Desktop\ForensicLogs_$(hostname)_$(Get-Date -f 'yyyyMMdd_HHmmss')",
-    [int]   $MaxEventsPerLog = 5000,
-    [switch]$SkipLargeScans
+    [int]   $MaxEventsPerLog = 5000,   # 0 = every event
+    [switch]$SkipLargeScans,
+    [string]$MemoryDumpTool,      # optional path to WinPmem for a full RAM image
+    [switch]$NoIcons,
+    [switch]$BrowserArtifacts,    # opt-in: extensions, history, downloads, login metadata
+    [string]$IocFile,             # optional domains / extension IDs, one per line
+    [string]$UsersRoot = "$env:SystemDrive\Users"
 )
 
-Set-StrictMode -Version Latest
+if ($IocFile) {
+    if (-not (Test-Path -LiteralPath $IocFile -PathType Leaf)) { Write-Error "Indicator file not found: $IocFile"; exit 2 }
+    $BrowserArtifacts = $true
+}
+
+# StrictMode stays off: one missing property must not abort a whole section
+Set-StrictMode -Off
 $ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference    = "SilentlyContinue"
 
@@ -38,10 +49,58 @@ foreach ($dir in @($OutputPath, $CsvDir, $RawDir)) {
 }
 
 # --- HELPERS ----------------------------------------------------------------
+# Emoji need Windows Terminal or PowerShell 7; the legacy console shows boxes
+$UseIcons = (-not $NoIcons) -and ($env:WT_SESSION -or $PSVersionTable.PSVersion.Major -ge 7)
+if ($UseIcons) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {} }
+
+function Get-Icon {
+    param([string]$Title)
+    if (-not $UseIcons) { return "" }
+    $code = switch -Regex ($Title) {
+        "VOLATILE|MEMORY"     { 0x1F9E0; break }
+        "INSTALL DATE|INSTALLATION" { 0x1F4C5; break }
+        "BROWSER"             { 0x1F9ED; break }
+        "SECURITY|DEFENDER"   { 0x1F6E1; break }
+        "NETWORK|RDP"         { 0x1F310; break }
+        "USB"                 { 0x1F50C; break }
+        "USER"                { 0x1F464; break }
+        "PROCESS"             { 0x1F9E9; break }
+        "SUMMARY"             { 0x1F4CA; break }
+        "SOFTWARE|APPLICATION" { 0x1F4E6; break }
+        default               { 0x1F4C1 }
+    }
+    return [char]::ConvertFromUtf32($code) + " "
+}
+
+# One line, safely truncated; works when the message is empty
+function Get-Text {
+    param($Value, [int]$Max = 300)
+    $text = ([string]$Value) -replace "[`r`n`t]+", " "
+    if ($text.Length -gt $Max) { $text.Substring(0, $Max) } else { $text }
+}
+
+function ConvertTo-UtcString {
+    param($Date)
+    if ($Date) { $Date.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss'Z'") } else { "" }
+}
+
+function Get-UtcNow { [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") }
+
+# Save one set of objects as CSV
+function Save-Table {
+    param($Data, [string]$FileName, [string]$Title)
+    $rows = @($Data)
+    if ($rows.Count -gt 0) {
+        $rows | Export-Csv (Join-Path $CsvDir $FileName) -NoTypeInformation -Encoding UTF8
+    }
+    Add-Content -Path $ReportFile -Value "`n[$Title] $($rows.Count) rows -> $FileName"
+    Write-Log "  -> $($rows.Count) rows -> $FileName"
+}
+
 function Write-Banner {
     Write-Host ""
     Write-Host " +===========================================================+" -ForegroundColor Cyan
-    Write-Host " |   FORENSIC WINDOWS LOG COLLECTOR v2.0                     |" -ForegroundColor Cyan
+    Write-Host " |   FORENSIC WINDOWS LOG COLLECTOR v3.0                     |" -ForegroundColor Cyan
     Write-Host " |   Vairav Technology Security Pvt. Ltd.                    |" -ForegroundColor Cyan
     Write-Host " |   Full-spectrum log acquisition - install date to now     |" -ForegroundColor Cyan
     Write-Host " +===========================================================+" -ForegroundColor Cyan
@@ -51,18 +110,20 @@ function Write-Banner {
 function Write-Section {
     param([string]$Title)
     Write-Host "`n======================================================" -ForegroundColor Cyan
-    Write-Host "  $Title" -ForegroundColor Yellow
+    Write-Host "  $(Get-Icon $Title)$Title" -ForegroundColor Yellow
     Write-Host "======================================================" -ForegroundColor Cyan
     Add-Content -Path $ReportFile -Value "`n################################################################################"
     Add-Content -Path $ReportFile -Value "## $Title"
-    Add-Content -Path $ReportFile -Value "## $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+    Add-Content -Path $ReportFile -Value "## $(Get-UtcNow)"
     Add-Content -Path $ReportFile -Value "################################################################################"
 }
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $colors = @{ "INFO" = "Green"; "WARN" = "Yellow"; "ERROR" = "Red"; "DEBUG" = "Gray" }
-    Write-Host "[$Level] $Message" -ForegroundColor $colors[$Level]
+    $marks = @{ "INFO" = 0x2705; "WARN" = 0x26A0; "ERROR" = 0x274C; "DEBUG" = 0x1F41B }
+    $mark = if ($UseIcons) { [char]::ConvertFromUtf32($marks[$Level]) + " " } else { "" }
+    Write-Host "$mark[$Level] $Message" -ForegroundColor $colors[$Level]
 }
 
 function Export-Events {
@@ -72,19 +133,31 @@ function Export-Events {
         [string]$CsvFileName,
         [string]$SectionTitle,
         [scriptblock]$ParseBlock,
-        [string]$FilterXml = $null
+        [string]$FilterXml = $null,
+        [int[]]$Levels
     )
     Write-Log "Collecting: $SectionTitle"
     Add-Content -Path $ReportFile -Value "`n[$SectionTitle]"
 
     try {
-        $splat = @{ LogName = $LogName; MaxEvents = $MaxEventsPerLog; ErrorAction = "SilentlyContinue" }
-        if ($EventIds) { $splat['Id'] = $EventIds }
+        # Get-WinEvent has no -Id parameter: IDs and levels go in the filter
+        $filter = @{ LogName = $LogName }
+        if ($EventIds) { $filter['Id'] = $EventIds }
+        if ($Levels)   { $filter['Level'] = $Levels }
+        $query = @{ ErrorAction = "Stop" }
+        if ($FilterXml) { $query['FilterXml'] = $FilterXml } else { $query['FilterHashtable'] = $filter }
+        if ($MaxEventsPerLog -gt 0) { $query['MaxEvents'] = $MaxEventsPerLog }
 
-        $events = if ($FilterXml) {
-            Get-WinEvent -FilterXml $FilterXml -MaxEvents $MaxEventsPerLog -ErrorAction SilentlyContinue
-        } else {
-            Get-WinEvent @splat
+        try {
+            $events = @(Get-WinEvent @query)
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike "NoMatchingEventsFound*") { throw }
+            $events = @()
+        }
+        if ($MaxEventsPerLog -gt 0 -and $events.Count -ge $MaxEventsPerLog) {
+            $note = "TRUNCATED: only the newest $MaxEventsPerLog events (use -MaxEventsPerLog 0 for all)"
+            Add-Content -Path $ReportFile -Value "  [$note]"
+            Write-Log "  $SectionTitle $note" "WARN"
         }
 
         if (-not $events) {
@@ -92,7 +165,7 @@ function Export-Events {
             return
         }
 
-        $parsed = $events | ForEach-Object { & $ParseBlock $_ } | Where-Object { $_ -ne $null }
+        $parsed = @($events | ForEach-Object { & $ParseBlock $_ } | Where-Object { $_ -ne $null })
 
         if ($parsed) {
             $parsed | Export-Csv -Path (Join-Path $CsvDir $CsvFileName) -NoTypeInformation -Encoding UTF8
@@ -105,12 +178,87 @@ function Export-Events {
     }
     catch {
         Add-Content -Path $ReportFile -Value "  [Error: $($_.Exception.Message)]"
+        Write-Log "  $SectionTitle not collected: $($_.Exception.Message)" "WARN"
     }
 }
 
 function Format-EventXml {
     param($Event)
     try { [xml]$Event.ToXml() } catch { $null }
+}
+
+# --- 0. VOLATILE (IN-MEMORY) DATA: collected first, lost at reboot ----------
+function Get-MemoryImage {
+    if (-not $MemoryDumpTool) { return }
+    Write-Section "0a. FULL MEMORY IMAGE"
+    $image = Join-Path $RawDir "memory.raw"
+    if (Test-Path -LiteralPath $MemoryDumpTool -PathType Leaf) {
+        & $MemoryDumpTool $image | Out-Host
+    }
+    # WinPmem exit codes differ between releases, so check the file itself
+    if ((Test-Path -LiteralPath $image) -and (Get-Item -LiteralPath $image).Length -gt 0) {
+        Add-Content -Path $ReportFile -Value "Full memory image: $image (tool: $MemoryDumpTool)"
+        Write-Log "Memory image: $image"
+    } else {
+        Add-Content -Path $ReportFile -Value "Full memory image: FAILED (tool: $MemoryDumpTool)"
+        Write-Log "Memory acquisition failed (needs Administrator)" "ERROR"
+    }
+}
+
+function Get-VolatileData {
+    Write-Section "0. VOLATILE (IN-MEMORY) DATA"
+
+    $procs = @(Get-CimInstance Win32_Process)
+    $hashCache = @{}
+    $sigCache  = @{}
+    $rows = foreach ($p in $procs) {
+        $path = $p.ExecutablePath
+        if ($path -and -not $hashCache.ContainsKey($path)) {
+            $hashCache[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            $sigCache[$path]  = [string](Get-AuthenticodeSignature -LiteralPath $path).Status
+        }
+        [PSCustomObject]@{
+            PID            = $p.ProcessId
+            PPID           = $p.ParentProcessId
+            Name           = $p.Name
+            ExecutablePath = $path
+            CommandLine    = $p.CommandLine
+            StartedUtc     = ConvertTo-UtcString $p.CreationDate
+            SHA256         = if ($path) { $hashCache[$path] } else { "" }
+            Signature      = if ($path) { $sigCache[$path] } else { "" }
+        }
+    }
+    Save-Table $rows "00a_volatile_processes.csv" "Processes in memory"
+
+    $modules = foreach ($proc in Get-Process) {
+        foreach ($m in $proc.Modules) {
+            [PSCustomObject]@{ PID = $proc.Id; Process = $proc.ProcessName; Module = $m.ModuleName; Path = $m.FileName }
+        }
+    }
+    Save-Table $modules "00b_volatile_loaded_modules.csv" "Loaded modules (DLLs)"
+
+    $tcp = Get-NetTCPConnection | Select-Object @{N="Protocol";E={"TCP"}}, LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess
+    $udp = Get-NetUDPEndpoint   | Select-Object @{N="Protocol";E={"UDP"}}, LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess
+    Save-Table (@($tcp) + @($udp)) "00c_volatile_network_endpoints.csv" "Network endpoints"
+
+    Save-Table (Get-DnsClientCache | Select-Object Entry, Type, Data, TimeToLive) "00d_volatile_dns_cache.csv" "DNS cache"
+    Save-Table (Get-NetNeighbor | Select-Object InterfaceAlias, IPAddress, LinkLayerAddress, State) "00e_volatile_arp.csv" "ARP cache"
+    Save-Table (Get-SmbSession | Select-Object ClientComputerName, ClientUserName, NumOpens, SecondsExists) "00f_volatile_smb_sessions.csv" "Inbound SMB sessions"
+    Save-Table (Get-CimInstance Win32_LoggedOnUser | ForEach-Object {
+        [PSCustomObject]@{ User = "$($_.Antecedent.Domain)\$($_.Antecedent.Name)"; LogonId = $_.Dependent.LogonId }
+    }) "00g_volatile_logon_sessions.csv" "Logon sessions"
+    Save-Table (Get-CimInstance Win32_SystemDriver -Filter "State='Running'" | Select-Object Name, DisplayName, PathName) "00h_volatile_drivers.csv" "Running drivers"
+    Save-Table ([IO.Directory]::GetFiles("\\.\pipe\") | ForEach-Object { [PSCustomObject]@{ Pipe = $_ } }) "00i_volatile_named_pipes.csv" "Named pipes"
+
+    # Text output from built-in tools, including live event trace sessions
+    $volatileDir = Join-Path $RawDir "volatile"
+    New-Item -ItemType Directory -Force -Path $volatileDir | Out-Null
+    logman query -ets          | Out-File (Join-Path $volatileDir "etw_sessions.txt") -Encoding UTF8
+    klist sessions             | Out-File (Join-Path $volatileDir "kerberos_sessions.txt") -Encoding UTF8
+    quser 2>&1                 | Out-File (Join-Path $volatileDir "interactive_users.txt") -Encoding UTF8
+    ipconfig /displaydns       | Out-File (Join-Path $volatileDir "ipconfig_displaydns.txt") -Encoding UTF8
+    netstat -ano               | Out-File (Join-Path $volatileDir "netstat.txt") -Encoding UTF8
+    route print                | Out-File (Join-Path $volatileDir "routes.txt") -Encoding UTF8
 }
 
 # --- 1. SYSTEM INSTALLATION DATE --------------------------------------------
@@ -166,7 +314,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated    = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated    = (ConvertTo-UtcString $e.TimeCreated)
             EventId        = $e.Id
             SubjectUser    = ($d | Where-Object Name -eq "SubjectUserName").'#text'
             TargetUser     = ($d | Where-Object Name -eq "TargetUserName").'#text'
@@ -192,7 +340,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated    = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated    = (ConvertTo-UtcString $e.TimeCreated)
             EventId        = $e.Id
             TargetUser     = ($d | Where-Object Name -eq "TargetUserName").'#text'
             TargetDomain   = ($d | Where-Object Name -eq "TargetDomainName").'#text'
@@ -214,7 +362,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             User        = ($d | Where-Object Name -eq "TargetUserName").'#text'
             Domain      = ($d | Where-Object Name -eq "TargetDomainName").'#text'
@@ -236,7 +384,7 @@ function Get-SecurityLogs {
             4756 {"Member Added to Group"} 4757 {"Member Removed from Group"} 4767 {"Account Unlocked"}
             default {"Account Event"} }
         [PSCustomObject]@{
-            TimeCreated   = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated   = (ConvertTo-UtcString $e.TimeCreated)
             EventId       = $e.Id
             EventDesc     = $eventDesc
             TargetUser    = ($d | Where-Object Name -eq "TargetUserName").'#text'
@@ -254,7 +402,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             SubjectUser  = ($d | Where-Object Name -eq "SubjectUserName").'#text'
             SubjectDomain= ($d | Where-Object Name -eq "SubjectDomainName").'#text'
@@ -271,7 +419,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated   = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated   = (ConvertTo-UtcString $e.TimeCreated)
             SubjectUser   = ($d | Where-Object Name -eq "SubjectUserName").'#text'
             ObjectType    = ($d | Where-Object Name -eq "ObjectType").'#text'
             ObjectName    = ($d | Where-Object Name -eq "ObjectName").'#text'
@@ -293,7 +441,7 @@ function Get-SecurityLogs {
             $suspicious = "!SUSPICIOUS!"
         }
         [PSCustomObject]@{
-            TimeCreated   = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated   = (ConvertTo-UtcString $e.TimeCreated)
             SubjectUser   = ($d | Where-Object Name -eq "SubjectUserName").'#text'
             NewProcess    = ($d | Where-Object Name -eq "NewProcessName").'#text'
             ParentProcess = ($d | Where-Object Name -eq "ParentProcessName").'#text'
@@ -311,7 +459,7 @@ function Get-SecurityLogs {
         if (-not $xml) { return }
         $d = $xml.Event.EventData.Data
         [PSCustomObject]@{
-            TimeCreated    = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated    = (ConvertTo-UtcString $e.TimeCreated)
             SubjectUser    = ($d | Where-Object Name -eq "SubjectUserName").'#text'
             Category       = ($d | Where-Object Name -eq "CategoryId").'#text'
             SubCategory    = ($d | Where-Object Name -eq "SubcategoryId").'#text'
@@ -325,16 +473,15 @@ function Get-SystemLogs {
     Write-Section "3. SYSTEM EVENT LOGS"
 
     # System errors and warnings
-    Export-Events -LogName "System" -EventIds $null -CsvFileName "03a_system_errors.csv" `
+    Export-Events -LogName "System" -EventIds $null -CsvFileName "03a_system_errors.csv" -Levels @(1,2,3) `
         -SectionTitle "System Errors and Warnings" -ParseBlock {
         param($e)
-        if ($e.Level -gt 3) { return }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             Level        = switch($e.Level){ 1{"Critical"} 2{"Error"} 3{"Warning"} default{"Info"} }
             Source       = $e.ProviderName
-            Message      = ($e.Message -replace "`n"," " -replace "`r"," ").Substring(0, [Math]::Min(300, $e.Message.Length))
+            Message      = (Get-Text $e.Message 300)
             Computer     = $e.MachineName
         }
     }
@@ -348,11 +495,11 @@ function Get-SystemLogs {
             7036 {"Service State Changed"} 7040 {"Service Start Type Changed"}
             7045 {"New Service Installed"} default {"Service Event"} }
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = $desc
             ServiceName = if($e.Message -match "service name is ([^.`n]+)") { $Matches[1] } else { $e.Properties[0].Value }
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(200, $e.Message.Length))
+            Message     = (Get-Text $e.Message 200)
         }
     }
 
@@ -366,11 +513,11 @@ function Get-SystemLogs {
             6008 {"Unexpected Shutdown"}       6009 {"System Version Info"}
             default {"Startup/Shutdown"} }
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = $desc
             User        = if($e.UserId) { $e.UserId.Value } else { "SYSTEM" }
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(250, $e.Message.Length))
+            Message     = (Get-Text $e.Message 250)
         }
     }
 
@@ -379,10 +526,10 @@ function Get-SystemLogs {
         -CsvFileName "03d_disk_driver_errors.csv" -SectionTitle "Disk/Driver Errors" -ParseBlock {
         param($e)
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             Source      = $e.ProviderName
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(300, $e.Message.Length))
+            Message     = (Get-Text $e.Message 300)
         }
     }
 }
@@ -391,16 +538,15 @@ function Get-SystemLogs {
 function Get-ApplicationLogs {
     Write-Section "4. APPLICATION EVENT LOGS"
 
-    Export-Events -LogName "Application" -EventIds $null -CsvFileName "04a_application_errors.csv" `
+    Export-Events -LogName "Application" -EventIds $null -CsvFileName "04a_application_errors.csv" -Levels @(1,2,3) `
         -SectionTitle "Application Errors and Warnings" -ParseBlock {
         param($e)
-        if ($e.Level -gt 3) { return }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             Level        = switch($e.Level){ 1{"Critical"} 2{"Error"} 3{"Warning"} default{"Info"} }
             Source       = $e.ProviderName
-            Message      = ($e.Message -replace "`n"," " -replace "`r","").Substring(0, [Math]::Min(400, $e.Message.Length))
+            Message      = (Get-Text $e.Message 400)
         }
     }
 
@@ -409,7 +555,7 @@ function Get-ApplicationLogs {
         -CsvFileName "04b_app_crashes.csv" -SectionTitle "Application Crashes (WER)" -ParseBlock {
         param($e)
         [PSCustomObject]@{
-            TimeCreated   = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated   = (ConvertTo-UtcString $e.TimeCreated)
             EventId       = $e.Id
             EventDesc     = if($e.Id -eq 1000){"App Crash"}elseif($e.Id -eq 1001){"Crash Report Queued"}else{"Hang"}
             Application   = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
@@ -433,9 +579,9 @@ function Get-PowerShellLogs {
             $suspicious = "!SUSPICIOUS!"
         }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
-            ScriptBlock  = $msg.Substring(0, [Math]::Min(500, $msg.Length)) -replace "`n"," "
+            ScriptBlock  = Get-Text $msg 4000
             Suspicious   = $suspicious
         }
     }
@@ -445,10 +591,10 @@ function Get-PowerShellLogs {
         -CsvFileName "05b_ps_engine.csv" -SectionTitle "PowerShell Engine Events" -ParseBlock {
         param($e)
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = if($e.Id -eq 400){"PS Engine Started"}elseif($e.Id -eq 403){"PS Engine Stopped"}else{"Provider Loaded"}
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(300, $e.Message.Length))
+            Message     = (Get-Text $e.Message 300)
         }
     }
 }
@@ -467,12 +613,12 @@ function Get-TaskSchedulerLogs {
             202 {"Task Action Failed"} 325 {"Task Engine Started"} 326 {"Task Engine Stopped"}
             327 {"Task Engine Idle"}  default {"Task Event"} }
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = $desc
             TaskName    = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
             User        = if($e.Properties.Count -gt 1) { $e.Properties[1].Value } else { "System" }
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(250, $e.Message.Length))
+            Message     = (Get-Text $e.Message 250)
         }
     }
 
@@ -555,7 +701,7 @@ function Get-NetworkLogs {
         $d = $xml.Event.EventData.Data
         $desc = switch($e.Id){ 5156{"Permitted"} 5157{"Blocked"} 5158{"Bind Permitted"} 5159{"Bind Blocked"} default{"?"} }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             Action       = $desc
             ProcessName  = ($d | Where-Object Name -eq "Application").'#text'
@@ -582,7 +728,7 @@ function Get-RDPLogs {
             24 {"Session Disconnect"} 25 {"Session Reconnect"} 39 {"Session Disconnect (different session)"}
             40 {"Session Requested Disconnect"} default {"RDP Event"} }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             EventDesc    = $desc
             User         = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
@@ -597,11 +743,11 @@ function Get-RDPLogs {
         -SectionTitle "RDP Core Auth Events (131, 98)" -ParseBlock {
         param($e)
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = if($e.Id -eq 131){"RDP Connection Request"}else{"Connection Closed"}
             ClientIP    = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(200, $e.Message.Length))
+            Message     = (Get-Text $e.Message 200)
         }
     }
 }
@@ -620,7 +766,7 @@ function Get-DefenderLogs {
             1012 {"History Delete Failed"} 1116 {"Platform Warning (Malware)"} 1117 {"Malware Action Platform"}
             1118 {"Antimalware Expired"} 1119 {"Critical Error"} default {"Defender Event"} }
         [PSCustomObject]@{
-            TimeCreated  = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             EventDesc    = $desc
             ThreatName   = if($e.Properties.Count -gt 7) { $e.Properties[7].Value } else { "Unknown" }
@@ -645,10 +791,10 @@ function Get-WMIAndAppLockerLogs {
             5859 {"Event Subscription Created"} 5860 {"Event Consumer Created"} 5861 {"Filter-Consumer Binding"}
             default {"WMI Event"} }
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = $desc
-            Message     = ($e.Message -replace "`n"," ").Substring(0, [Math]::Min(400, $e.Message.Length))
+            Message     = (Get-Text $e.Message 400)
         }
     }
 
@@ -658,7 +804,7 @@ function Get-WMIAndAppLockerLogs {
         param($e)
         $desc = switch($e.Id){ 8003{"Allowed(Audit)"}  8004{"Blocked(Audit)"} 8006{"Script Allowed"} 8007{"Script Blocked"} default{"AppLocker"} }
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = $desc
             User        = if($e.UserId) { $e.UserId.Value } else { "Unknown" }
@@ -677,7 +823,7 @@ function Get-USBLogs {
         -SectionTitle "USB Connection Events" -ParseBlock {
         param($e)
         [PSCustomObject]@{
-            TimeCreated = $e.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            TimeCreated = (ConvertTo-UtcString $e.TimeCreated)
             EventId     = $e.Id
             EventDesc   = if($e.Id -in @(2003,2004)){"Device Connected"}else{"Device Disconnected"}
             DeviceId    = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
@@ -791,7 +937,7 @@ function Get-ProcessServiceSnapshot {
         $processes | Export-Csv (Join-Path $CsvDir "13a_processes.csv") -NoTypeInformation -Encoding UTF8
         Add-Content -Path $ReportFile -Value "`n[Running Processes]"
         $processes | Sort-Object PID | ForEach-Object {
-            Add-Content -Path $ReportFile -Value ("  PID={0,-7} PPID={1,-7} {2,-30} User={3,-20} CMD={4}" -f $_.PID,$_.PPID,$_.Name,$_.Owner,($_.CommandLine -replace "`n"," ").Substring(0,[Math]::Min(100,$_.CommandLine.Length)))
+            Add-Content -Path $ReportFile -Value ("  PID={0,-7} PPID={1,-7} {2,-30} User={3,-20} CMD={4}" -f $_.PID,$_.PPID,$_.Name,$_.Owner,(Get-Text $_.CommandLine 200))
         }
     }
 
@@ -831,6 +977,308 @@ function Get-InstalledSoftware {
     }
 }
 
+# --- 15. BROWSER ARTIFACTS (opt-in: -BrowserArtifacts) -----------------------
+# Extensions, history, downloads and saved-login METADATA. Passwords are never
+# read or decrypted. Nothing is looked up online.
+$SqliteSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ForensicSqlite {
+    const string Lib = "winsqlite3";   // ships with Windows 10 / Server 2016+
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_open_v2(byte[] file, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int n, out IntPtr st, IntPtr tail);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_step(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_count(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sqlite3_column_text(IntPtr st, int i);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_bytes(IntPtr st, int i);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr st);
+    [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+    static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+    public static List<string[]> Query(string file, string sql) {
+        IntPtr db, st = IntPtr.Zero;
+        var rows = new List<string[]>();
+        int rc = sqlite3_open_v2(Z(file), out db, 2, IntPtr.Zero);
+        try {
+            if (rc != 0) throw new Exception("sqlite open error " + rc);
+            rc = sqlite3_prepare_v2(db, Z(sql), -1, out st, IntPtr.Zero);
+            if (rc != 0) throw new Exception("sqlite prepare error " + rc);
+            while ((rc = sqlite3_step(st)) == 100) {
+                var row = new string[sqlite3_column_count(st)];
+                for (int i = 0; i < row.Length; i++) {
+                    IntPtr p = sqlite3_column_text(st, i);
+                    var b = new byte[p == IntPtr.Zero ? 0 : sqlite3_column_bytes(st, i)];
+                    if (b.Length > 0) Marshal.Copy(p, b, 0, b.Length);
+                    row[i] = Encoding.UTF8.GetString(b);
+                }
+                rows.Add(row);
+            }
+            if (rc != 101) throw new Exception("sqlite read error " + rc);
+        } finally {
+            if (st != IntPtr.Zero) sqlite3_finalize(st);
+            sqlite3_close(db);
+        }
+        return rows;
+    }
+}
+'@
+
+# Copy a file the browser may still hold open
+function Copy-Shared {
+    param([string]$Source, [string]$Destination)
+    $in = [IO.File]::Open($Source, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $out = [IO.File]::Create($Destination)
+        try { $in.CopyTo($out) } finally { $out.Dispose() }
+    } finally { $in.Dispose() }
+}
+
+# Run SQL on a private temporary copy; the browser's own file is never opened
+function Read-BrowserDb {
+    param([string]$Path, [string]$Sql, [string]$KeepAs)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        foreach ($suffix in "", "-wal", "-journal") {
+            if (Test-Path -LiteralPath "$Path$suffix") {
+                Copy-Shared "$Path$suffix" (Join-Path $tmp "db$suffix")
+                if ($KeepAs) {
+                    $keep = Join-Path $RawDir "browser"
+                    New-Item -ItemType Directory -Force -Path $keep | Out-Null
+                    Copy-Item -LiteralPath (Join-Path $tmp "db$suffix") -Destination (Join-Path $keep "$KeepAs$suffix")
+                }
+            }
+        }
+        foreach ($row in [ForensicSqlite]::Query((Join-Path $tmp "db"), $Sql)) { , $row }
+    } catch {
+        Add-Content -Path $ReportFile -Value "  [!] could not read ${Path}: $($_.Exception.Message)"
+        Write-Log "Could not read $Path" "WARN"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
+}
+
+function Read-Json {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+            # PS 5.1 rejects empty property names, which browser files can contain
+            $text -replace '([{,])\s*""\s*:', '$1"_empty":' | ConvertFrom-Json
+        } catch {
+            Add-Content -Path $ReportFile -Value "  [!] could not parse ${Path}: $($_.Exception.Message)"
+        }
+    }
+}
+
+function ConvertFrom-Epoch {
+    param($Value, [double]$PerSecond, [double]$Offset = 0)
+    if (-not $Value) { return "" }
+    $seconds = [double]$Value / $PerSecond - $Offset
+    if ($seconds -le 0) { return "" }
+    ([DateTime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)).AddSeconds($seconds).ToString("yyyy-MM-dd HH:mm:ss'Z'")
+}
+function ConvertFrom-WebKit { param($Value) ConvertFrom-Epoch $Value 1000000 11644473600 }
+
+# Page titles and URLs are attacker-controlled: stop spreadsheet formulas
+function Protect-Cell { param($Value) $v = [string]$Value; if ($v -match '^[=+\-@\t\r]') { "'$v" } else { $v } }
+
+function Add-Row {
+    param([string]$Table, $Who, [System.Collections.Specialized.OrderedDictionary]$Fields)
+    $row = [ordered]@{ user = $Who[0]; browser = $Who[1]; profile = $Who[2] }
+    foreach ($key in $Fields.Keys) { $row[$key] = Protect-Cell $Fields[$key] }
+    $script:BrowserRows[$Table].Add([PSCustomObject]$row)
+}
+
+function Add-Flag {
+    param($Who, [string]$Type, [string]$Item, $Reasons, [string]$Time)
+    $why = @($Reasons | Where-Object { $_ })
+    if ($why.Count) { Add-Row "flagged" $Who ([ordered]@{ type = $Type; item = $Item; reason = ($why -join "; "); time_utc = $Time }) }
+}
+
+function Get-UrlReasons {
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or -not $uri.Host) { return }
+    $hostName = $uri.Host.ToLower().Trim('[', ']').TrimEnd('.')
+    $parts = $hostName.Split('.')
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        if ($script:Iocs.Contains(($parts[$i..($parts.Count - 1)] -join '.'))) { "matches indicator list"; break }
+    }
+    if ($uri.IdnHost -match 'xn--') { "punycode (look-alike) domain" }
+    $ip = $null
+    if ([Net.IPAddress]::TryParse($hostName, [ref]$ip) -and
+        $hostName -notmatch '^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd]|fe80)') {
+        "public IP address instead of a domain"
+    }
+}
+
+function Add-Extension {
+    param($Who, $Id, $Name, $Version, $Enabled, $Source, $Installed, $Permissions, [bool]$Sideloaded)
+    $perms = @($Permissions | Where-Object { $_ -is [string] } | Sort-Object -Unique)
+    Add-Row "extensions" $Who ([ordered]@{ id = $Id; name = $Name; version = $Version; enabled = $Enabled
+        source = $Source; installed_utc = $Installed; permissions = ($perms -join " ") })
+    $allSites = @($perms | Where-Object { $_ -in '<all_urls>', '*://*/*', 'http://*/*', 'https://*/*' }).Count
+    $sensitive = @($perms | Where-Object { $_ -in 'cookies', 'webRequest', 'debugger', 'proxy', 'nativeMessaging' }).Count
+    $why = @(
+        if ($script:Iocs.Contains(([string]$Id).ToLower())) { "matches indicator list" }
+        if ($Sideloaded) { "not installed from the browser's store" }
+        if ($allSites -and $sensitive) { "can access all sites plus sensitive APIs" }
+    )
+    Add-Flag $Who "extension" "$Name ($Id)" $why $Installed
+}
+
+function Add-Download {
+    param($Who, $Time, $Url, $Referrer, $Target, $Bytes, $Danger)
+    Add-Row "downloads" $Who ([ordered]@{ start_utc = $Time; source_url = $Url; referrer = $Referrer
+        saved_path = $Target; bytes = $Bytes; danger_type = $Danger })
+    $why = @(
+        Get-UrlReasons $Url
+        Get-UrlReasons $Referrer | ForEach-Object { "referrer $_" }
+        if ($Target -match '\.(exe|msi|scr|bat|cmd|ps1|vbs|js|jse|hta|lnk|iso|img|dll|jar|sh|run|deb|rpm|apk|docm|xlsm)$') { "executable or script file" }
+        if ($Danger -and $Danger -notin '0', '4') { "browser danger warning (type $Danger)" }
+    )
+    Add-Flag $Who "download" "$Target <- $Url" $why $Time
+}
+
+function Add-Login {
+    param($Who, $Site, $User, $Created, $Used, $Times)
+    Add-Row "saved_logins" $Who ([ordered]@{ site = $Site; username = $User; created_utc = $Created; last_used_utc = $Used; times_used = $Times })
+    Add-Flag $Who "saved_login" $Site (Get-UrlReasons $Site) $Used
+}
+
+function Read-ChromiumProfile {
+    param($Who, [string]$Dir, [string]$Tag)
+    $settings = @{}
+    foreach ($file in "Preferences", "Secure Preferences") {
+        $node = (Read-Json (Join-Path $Dir $file)).extensions.settings
+        if ($node) {
+            foreach ($entry in $node.PSObject.Properties) {
+                if (-not $settings[$entry.Name]) { $settings[$entry.Name] = @{} }
+                foreach ($p in $entry.Value.PSObject.Properties) { $settings[$entry.Name][$p.Name] = $p.Value }
+            }
+        }
+    }
+    foreach ($id in $settings.Keys) {
+        $info = $settings[$id]
+        $loc = $info['location']
+        if ($loc -eq 5 -or $id -cnotmatch '^[a-p]{32}$') { continue }   # built-in component
+        $folder = [string]$info['path']
+        if ($folder -and -not [IO.Path]::IsPathRooted($folder)) { $folder = Join-Path (Join-Path $Dir "Extensions") $folder }
+        $man = $info['manifest']
+        if (-not $man -and $folder) { $man = Read-Json (Join-Path $folder "manifest.json") }
+        if (-not $man) { continue }
+        $name = [string]$man.name
+        if ($name -match '^__MSG_(.+)__$' -and $folder) {
+            $key = $Matches[1]
+            $locale = if ($man.default_locale) { $man.default_locale } else { "en" }
+            $msg = (Read-Json (Join-Path $folder "_locales\$locale\messages.json")).$key.message
+            if ($msg) { $name = $msg }
+        }
+        $source = switch ($loc) { 1 {"installed"} 4 {"unpacked"} 8 {"command line"} 10 {"policy"} default {"external ($loc)"} }
+        if ($info['from_webstore']) { $source += ", web store" }
+        $sideloaded = $loc -in 4, 8 -or ($loc -ne 10 -and $info['from_webstore'] -eq $false)
+        $perms = @($man.permissions) + @($man.host_permissions) + @($man.content_scripts | ForEach-Object { $_.matches })
+        $enabled = if ($info['state'] -eq 0 -or @($info['disable_reasons'] | Where-Object { $_ }).Count) { "no" } else { "yes" }
+        $time = if ($info['first_install_time']) { $info['first_install_time'] } else { $info['install_time'] }
+        Add-Extension $Who $id $name $man.version $enabled $source (ConvertFrom-WebKit $time) $perms $sideloaded
+    }
+
+    $history = Join-Path $Dir "History"
+    Read-BrowserDb $history "SELECT v.visit_time, u.url, u.title, u.visit_count FROM visits v JOIN urls u ON u.id = v.url ORDER BY v.visit_time" "${Tag}_History" |
+        ForEach-Object {
+            $when = ConvertFrom-WebKit $_[0]
+            Add-Row "history" $Who ([ordered]@{ visit_utc = $when; url = $_[1]; title = $_[2]; visit_count = $_[3] })
+            Add-Flag $Who "visit" $_[1] (Get-UrlReasons $_[1]) $when
+        }
+    Read-BrowserDb $history "SELECT d.start_time, (SELECT c.url FROM downloads_url_chains c WHERE c.id = d.id ORDER BY c.chain_index DESC LIMIT 1), d.referrer, d.target_path, d.total_bytes, d.danger_type FROM downloads d ORDER BY d.start_time" |
+        ForEach-Object { Add-Download $Who (ConvertFrom-WebKit $_[0]) $_[1] $_[2] $_[3] $_[4] $_[5] }
+    # password_value is deliberately not selected
+    foreach ($db in "Login Data", "Login Data For Account") {
+        Read-BrowserDb (Join-Path $Dir $db) "SELECT origin_url, username_value, date_created, date_last_used, times_used FROM logins WHERE blacklisted_by_user = 0" |
+            ForEach-Object { Add-Login $Who $_[0] $_[1] (ConvertFrom-WebKit $_[2]) (ConvertFrom-WebKit $_[3]) $_[4] }
+    }
+}
+
+function Read-FirefoxProfile {
+    param($Who, [string]$Dir, [string]$Tag)
+    foreach ($a in (Read-Json (Join-Path $Dir "extensions.json")).addons) {
+        if ($a.type -ne "extension" -or $a.location -like "app-builtin*" -or $a.location -like "app-system*") { continue }
+        $perms = @($a.userPermissions.permissions) + @($a.userPermissions.origins)
+        $enabled = if ($a.active) { "yes" } else { "no" }
+        $unsigned = $null -ne $a.signedState -and $a.signedState -le 0
+        Add-Extension $Who $a.id $a.defaultLocale.name $a.version $enabled "$($a.location) $($a.sourceURI)" (ConvertFrom-Epoch $a.installDate 1000) $perms $unsigned
+    }
+    $places = Join-Path $Dir "places.sqlite"
+    Read-BrowserDb $places "SELECT v.visit_date, p.url, p.title, p.visit_count FROM moz_historyvisits v JOIN moz_places p ON p.id = v.place_id ORDER BY v.visit_date" "${Tag}_places.sqlite" |
+        ForEach-Object {
+            $when = ConvertFrom-Epoch $_[0] 1000000
+            Add-Row "history" $Who ([ordered]@{ visit_utc = $when; url = $_[1]; title = $_[2]; visit_count = $_[3] })
+            Add-Flag $Who "visit" $_[1] (Get-UrlReasons $_[1]) $when
+        }
+    Read-BrowserDb $places "SELECT a.dateAdded, p.url, a.content FROM moz_annos a JOIN moz_anno_attributes n ON n.id = a.anno_attribute_id JOIN moz_places p ON p.id = a.place_id WHERE n.name = 'downloads/destinationFileURI'" |
+        ForEach-Object { Add-Download $Who (ConvertFrom-Epoch $_[0] 1000000) $_[1] "" $_[2] "" "" }
+    foreach ($e in (Read-Json (Join-Path $Dir "logins.json")).logins) {
+        Add-Login $Who $e.hostname "(encrypted by Firefox)" (ConvertFrom-Epoch $e.timeCreated 1000) (ConvertFrom-Epoch $e.timeLastUsed 1000) $e.timesUsed
+    }
+}
+
+function Get-BrowserArtifacts {
+    if (-not $BrowserArtifacts) { return }
+    Write-Section "15. BROWSER ARTIFACTS"
+    if (-not ("ForensicSqlite" -as [type])) {
+        try { Add-Type -TypeDefinition $SqliteSource -ErrorAction Stop }
+        catch { Write-Log "SQLite support failed to load: history and logins will be missing" "ERROR" }
+    }
+    $script:Iocs = New-Object 'System.Collections.Generic.HashSet[string]'
+    if ($IocFile) {
+        Get-Content -LiteralPath $IocFile | ForEach-Object { $_.Trim().ToLower() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { [void]$script:Iocs.Add($_) }
+    }
+    $script:BrowserRows = @{}
+    foreach ($name in "extensions", "history", "downloads", "saved_logins", "flagged") {
+        $script:BrowserRows[$name] = New-Object 'System.Collections.Generic.List[object]'
+    }
+
+    $roots = @{
+        "Chrome" = "AppData\Local\Google\Chrome\User Data"
+        "Edge"   = "AppData\Local\Microsoft\Edge\User Data"
+        "Brave"  = "AppData\Local\BraveSoftware\Brave-Browser\User Data"
+        "Firefox" = "AppData\Roaming\Mozilla\Firefox\Profiles"
+    }
+    $count = 0
+    foreach ($userDir in Get-ChildItem -LiteralPath $UsersRoot -Directory -Force) {
+        foreach ($browser in $roots.Keys) {
+            $root = Join-Path $userDir.FullName $roots[$browser]
+            if (-not (Test-Path -LiteralPath $root)) { continue }
+            foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -Force) {
+                $markers = if ($browser -eq "Firefox") { "places.sqlite", "extensions.json" } else { "Preferences", "History" }
+                if (-not ($markers | Where-Object { Test-Path -LiteralPath (Join-Path $dir.FullName $_) })) { continue }
+                $count++
+                $who = @($userDir.Name, $browser, $dir.Name)
+                $tag = ("$($userDir.Name)_${browser}_$($dir.Name)_$count") -replace '[^\w.\-]', '_'
+                try {
+                    if ($browser -eq "Firefox") { Read-FirefoxProfile $who $dir.FullName $tag }
+                    else { Read-ChromiumProfile $who $dir.FullName $tag }
+                } catch {
+                    Add-Content -Path $ReportFile -Value "  [!] $($who -join ' '): $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+
+    Add-Content -Path $ReportFile -Value "`nBrowser profiles found: $count | Indicators loaded: $($script:Iocs.Count)"
+    foreach ($name in "extensions", "history", "downloads", "saved_logins", "flagged") {
+        Save-Table $script:BrowserRows[$name].ToArray() "15_browser_$name.csv" "Browser $name"
+    }
+    Add-Content -Path $ReportFile -Value "`nFlagged items need analyst review; a flag alone does not prove malice."
+    $script:BrowserRows["flagged"] | Select-Object -Last 200 | ForEach-Object {
+        Add-Content -Path $ReportFile -Value "  [FLAG] $($_.user)/$($_.browser)/$($_.profile) $($_.type): $($_.item) -- $($_.reason) $($_.time_utc)"
+    }
+}
+
 # --- SUMMARY REPORT ---------------------------------------------------------
 function Write-Summary {
     Write-Section "COLLECTION SUMMARY"
@@ -847,7 +1295,7 @@ function Write-Summary {
   FORENSIC COLLECTION SUMMARY
   Host         : $HostName
   Install Date : $($script:InstallDate)
-  Collected    : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')
+  Collected    : $(Get-UtcNow)
   Analyst      : $env:USERNAME
 ================================================================================
 
@@ -884,17 +1332,17 @@ function Show-Disclaimer {
     Write-Host $border -ForegroundColor Red
     Write-Host ""
     Write-Host "  This tool is intended EXCLUSIVELY for:" -ForegroundColor Yellow
-    Write-Host "    ? Authorized forensic investigations" -ForegroundColor White
-    Write-Host "    ? Incident response on systems you OWN or have WRITTEN authorization" -ForegroundColor White
+    Write-Host "    - Authorized forensic investigations" -ForegroundColor White
+    Write-Host "    - Incident response on systems you OWN or have WRITTEN authorization" -ForegroundColor White
     Write-Host "      to analyze" -ForegroundColor White
-    Write-Host "    ? Security audits with documented written authorization" -ForegroundColor White
+    Write-Host "    - Security audits with documented written authorization" -ForegroundColor White
     Write-Host ""
     Write-Host "  UNAUTHORIZED USE is a criminal offense under:" -ForegroundColor Yellow
-    Write-Host "    ? Nepal Cyber Security Act 2082 (B.S.)" -ForegroundColor White
-    Write-Host "    ? Electronic Transactions Act 2063 (Nepal)" -ForegroundColor White
-    Write-Host "    ? Computer Fraud and Abuse Act - CFAA (United States)" -ForegroundColor White
-    Write-Host "    ? Computer Misuse Act 1990 (United Kingdom)" -ForegroundColor White
-    Write-Host "    ? Equivalent cybercrime statutes in your jurisdiction" -ForegroundColor White
+    Write-Host "    - Nepal Cyber Security Act 2082 (B.S.)" -ForegroundColor White
+    Write-Host "    - Electronic Transactions Act 2063 (Nepal)" -ForegroundColor White
+    Write-Host "    - Computer Fraud and Abuse Act - CFAA (United States)" -ForegroundColor White
+    Write-Host "    - Computer Misuse Act 1990 (United Kingdom)" -ForegroundColor White
+    Write-Host "    - Equivalent cybercrime statutes in your jurisdiction" -ForegroundColor White
     Write-Host ""
     Write-Host "  By proceeding, you CONFIRM that:" -ForegroundColor Yellow
     Write-Host "    [1] You have explicit WRITTEN authorization to collect logs from this system" -ForegroundColor White
@@ -910,7 +1358,7 @@ function Show-Disclaimer {
         ((Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
           Where-Object { $_.IPAddress -notmatch "^127\." } | Select-Object -First 1).IPAddress)) -ForegroundColor Cyan
     Write-Host ("  Run By      : {0}\{1} at {2} UTC" -f $env:USERDOMAIN, $env:USERNAME,
-        (Get-Date -Format "yyyy-MM-dd HH:mm:ss")) -ForegroundColor Cyan
+        ([DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss"))) -ForegroundColor Cyan
     Write-Host ""
 
     $confirm = Read-Host "  Do you have written authorization to collect logs from this system? [yes/NO]"
@@ -928,11 +1376,11 @@ function Show-Disclaimer {
     # Return acceptance record object - written to disk after output dir is created
     return [PSCustomObject]@{
         AcceptedBy   = "$env:USERDOMAIN\$env:USERNAME"
-        AcceptedAt   = (Get-Date -Format "yyyy-MM-dd HH:mm:ss UTC")
+        AcceptedAt   = (Get-UtcNow)
         Host         = $env:COMPUTERNAME
         HostIP       = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
                         Where-Object { $_.IPAddress -notmatch "^127\." } | Select-Object -First 1).IPAddress
-        Script       = "forensic_windows_log_collector.ps1 v2.0"
+        Script       = "forensic_windows_log_collector.ps1 v3.0"
         Purpose      = "Forensic log collection - authorized use only"
     }
 }
@@ -965,13 +1413,15 @@ Set-Content -Path $ReportFile -Value @"
 ================================================================================
   FORENSIC LOG COLLECTION REPORT - WINDOWS
   Host         : $HostName
-  Collected By : forensic_windows_log_collector.ps1 v2.0
-  Collection   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')
+  Collected By : forensic_windows_log_collector.ps1 v3.0
+  Collection   : $(Get-UtcNow)
   Analyst      : $env:USERNAME
   Run As Admin : $isAdmin
 ================================================================================
 "@
 
+Get-MemoryImage
+Get-VolatileData
 Get-InstallDate
 Get-SecurityLogs
 Get-SystemLogs
@@ -986,6 +1436,7 @@ Get-USBLogs
 Get-UserAccountInfo
 Get-ProcessServiceSnapshot
 Get-InstalledSoftware
+Get-BrowserArtifacts
 Write-Summary
 
 Write-Host ""
@@ -994,6 +1445,8 @@ Write-Log "Report : $ReportFile"
 Write-Log "CSVs   : $CsvDir"
 Write-Log "Summary: $SummaryFile"
 Write-Host ""
-Write-Host "[!] Hash the output for chain of custody:" -ForegroundColor Yellow
-Write-Host "    Get-FileHash '$OutputPath\*' -Algorithm SHA256 | Export-Csv '$OutputPath\HASHES.csv'" -ForegroundColor White
+$hashFile = Join-Path $OutputPath "HASHES.csv"
+Get-ChildItem $OutputPath -Recurse -File | Where-Object { $_.FullName -ne $hashFile } |
+    Get-FileHash -Algorithm SHA256 | Export-Csv $hashFile -NoTypeInformation -Encoding UTF8
+Write-Log "Hashes : $hashFile"
 Write-Host "    Compress-Archive -Path '$OutputPath' -DestinationPath 'Forensic_${HostName}_${Timestamp}.zip'" -ForegroundColor White
