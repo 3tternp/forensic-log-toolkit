@@ -5,30 +5,30 @@
 | | |
 |---|---|
 | **Author** | Prem Basnet (Astra) |
-| **Version** | 2.0 (Linux collector 2.1) |
+| **Version** | 3.0 |
 | **License** | Internal / Forensic Use |
 | **Platforms** | Linux (Bash) · Windows (PowerShell 5.1+) |
 
 ---
 
-## Table of Contents
+## 🧭 Table of Contents
 
-- [Overview](#overview)
-- [Files in this Toolkit](#files-in-this-toolkit)
-- [Prerequisites](#prerequisites)
-- [Quick Start](#quick-start)
-- [Output Structure](#output-structure)
-- [Log Coverage Linux](#log-coverage--linux)
+- [Overview](#-overview)
+- [Files in this Toolkit](#-files-in-this-toolkit)
+- [Prerequisites](#-prerequisites)
+- [Quick Start](#-quick-start)
+- [Output Structure](#-output-structure)
+- [Log Coverage Linux](#-log-coverage-linux)
 - [Log Coverage Windows](#log-coverage--windows)
-- [CSV Output Reference](#csv-output-reference)
-- [Chain of Custody](#chain-of-custody)
-- [Operational Notes](#operational-notes)
-- [Troubleshooting](#troubleshooting)
-- [Disclaimer](#disclaimer)
+- [CSV Output Reference](#-csv-output-reference)
+- [Chain of Custody](#-chain-of-custody)
+- [Operational Notes](#-operational-notes)
+- [Troubleshooting](#-troubleshooting)
+- [Disclaimer](#-disclaimer)
 
 ---
 
-## Overview
+## 📖 Overview
 
 This toolkit provides two forensic log collection scripts one for Linux (Bash) and one for Windows (PowerShell) designed to acquire, parse, and structure all available system logs from the date of OS installation through to the moment of collection. Raw logs are never dumped directly; every log source is normalized into structured, analysis-ready output.
 
@@ -43,7 +43,7 @@ Both scripts are designed to be run without any external dependencies beyond wha
 
 ---
 
-## Files in this Toolkit
+## 🗂️ Files in this Toolkit
 
 ```
 forensic-log-toolkit/
@@ -54,7 +54,7 @@ forensic-log-toolkit/
 
 ---
 
-## Prerequisites
+## ✅ Prerequisites
 
 ### Linux
 
@@ -82,7 +82,7 @@ forensic-log-toolkit/
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 ### Linux
 
@@ -125,7 +125,30 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 
 ---
 
-## Output Structure
+## 🧠 Volatile (In-Memory) Collection
+
+Both collectors gather data that is lost at reboot first, before any disk searches.
+
+| | Linux | Windows |
+|---|---|---|
+| Processes | `/proc`: executable hash, deleted binaries, writable+executable memory, `LD_PRELOAD` | hash, signature, command line, loaded DLLs |
+| Network | sockets, ARP, routes | TCP/UDP endpoints, DNS cache, ARP, SMB sessions |
+| In-memory logs | `dmesg`, current-boot journal, `/run/log/journal` | list of live ETW trace sessions, DNS cache |
+| Other | kernel modules, taint flag, deleted-but-open files | drivers, named pipes, logon and Kerberos sessions |
+
+A full RAM image is optional and needs a separately downloaded tool. Run it from your own trusted media:
+
+```bash
+sudo ./forensic_linux_log_collector.sh --memory-dumper /media/usb/avml
+```
+
+```powershell
+.\forensic_windows_log_collector.ps1 -MemoryDumpTool E:\winpmem.exe
+```
+
+A memory image holds passwords and keys. Store it encrypted.
+
+## 📂 Output Structure
 
 ### Linux Output
 
@@ -206,7 +229,7 @@ ForensicLogs_<hostname>_<timestamp>/
 
 ---
 
-## Log Coverage Linux
+## 🐧 Log Coverage Linux
 
 ### Section 1: System Installation Date
 Detects the OS installation timestamp using multiple methods in priority order: filesystem root inode birth time, dpkg log first entry, oldest RPM transaction timestamp, `/lost+found` ctime, and oldest entry in `/var/log`. Also collects OS version, kernel version, architecture, and current uptime.
@@ -313,7 +336,7 @@ Complete login history from wtmp (all historical sessions), failed login history
 
 ---
 
-## CSV Output Reference
+## 📊 CSV Output Reference
 
 All CSV files use UTF-8 encoding with headers in the first row. They are designed to be imported directly into Excel, pandas, or any SIEM platform.
 
@@ -372,7 +395,7 @@ OwningProcess, ProcessName, CreationTime
 
 ---
 
-## Chain of Custody
+## 🔗 Chain of Custody
 
 Both scripts print chain-of-custody commands at the end of every successful run. These should be executed immediately after collection before the output is moved or transferred.
 
@@ -413,7 +436,7 @@ Always record:
 
 ---
 
-## Operational Notes
+## 📝 Operational Notes
 
 ### Running on Live Systems vs. Images
 
@@ -455,7 +478,7 @@ The following patterns are auto-flagged in both scripts:
 
 ---
 
-## Troubleshooting
+## 🛠️ Troubleshooting
 
 ### Linux
 
@@ -501,7 +524,7 @@ Reduce the event cap: `.\forensic_windows_log_collector.ps1 -MaxEventsPerLog 100
 
 ---
 
-## Disclaimer
+## ⚖️ Disclaimer
 
 This toolkit is intended for use by authorized security personnel conducting legitimate forensic investigations, incident response activities, or security audits on systems for which they have explicit written authorization. Unauthorized use of these scripts against systems you do not own or have permission to analyze may violate computer fraud and cybercrime laws in your jurisdiction, including Nepal's Cyber Security Act 2082, the Computer Fraud and Abuse Act (CFAA), and equivalent statutes.
 

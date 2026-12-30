@@ -11,9 +11,14 @@
 # No "set -e": a search with no matches or a missing source must never stop
 # the collection partway through.
 set -uo pipefail
+umask 077          # evidence is readable by the collecting user only
+
+MEMORY_DUMPER=""   # optional path to AVML for a full RAM image
+USE_ICONS=1
+[[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]] || USE_ICONS=0
 
 # ─── CONFIGURATION ──────────────────────────────────────────────────────────
-SCRIPT_VERSION="2.1"
+SCRIPT_VERSION="3.0"
 REPORT_LIMIT=500   # newest lines shown per log section in the TXT report
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 HOSTNAME_VAL=$(hostname)
@@ -28,16 +33,36 @@ RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # ─── HELPERS ────────────────────────────────────────────────────────────────
-log_info()    { echo -e "${GREEN}[INFO]${NC}  $*"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+icon() { if (( USE_ICONS )); then printf '%s ' "$1"; fi; }
+log_info()    { echo -e "${GREEN}$(icon ✅)[INFO]${NC}  $*"; }
+log_warn()    { echo -e "${YELLOW}$(icon ⚠️)[WARN]${NC}  $*"; }
+# Quote one CSV field per argument and print the row
+csv_row() {
+    local out="" v
+    for v in "$@"; do v=${v//\"/\"\"}; v=${v//$'\n'/ }; out+="\"${v}\","; done
+    printf '%s\n' "${out%,}"
+}
+AWK_CSV='function csv(v){ gsub(/"/, "\"\"", v); return "\"" v "\"" }'
 log_section() { echo -e "\n${CYAN}${BOLD}══════════════════════════════════════════════════════${NC}"; \
-                echo -e "${CYAN}${BOLD}  $*${NC}"; \
+                echo -e "${CYAN}${BOLD}  $(icon "$(section_icon "$*")")$*${NC}"; \
                 echo -e "${CYAN}${BOLD}══════════════════════════════════════════════════════${NC}"; }
+
+section_icon() {
+    case "$1" in
+        *Volatile*|*Memory*) echo "🧠" ;;  *Install*)  echo "📅" ;;
+        *Authentication*)    echo "🔑" ;;  *Kernel*)   echo "⚙️" ;;
+        *Security*)          echo "🛡️" ;;  *Application*) echo "📦" ;;
+        *Network*)           echo "🌐" ;;  *Audit*)    echo "📋" ;;
+        *Integrity*)         echo "🔍" ;;  *Process*)  echo "🧩" ;;
+        *Login*)             echo "👤" ;;  *Summary*)  echo "📊" ;;
+        *)                   echo "📁" ;;
+    esac
+}
 
 banner() {
 cat << 'EOF'
  ╔═══════════════════════════════════════════════════════════╗
- ║   FORENSIC LINUX LOG COLLECTOR v2.0                       ║
+ ║   FORENSIC LINUX LOG COLLECTOR v3.0                       ║
  ║   Vairav Technology Security Pvt. Ltd.                    ║
  ║   Full-spectrum log acquisition — install date to now     ║
  ╚═══════════════════════════════════════════════════════════╝
@@ -132,6 +157,85 @@ setup() {
     log_info "Output directory: ${OUTPUT_DIR}"
 }
 
+# ─── 0. VOLATILE (IN-MEMORY) DATA — collected first, lost at reboot ─────────
+acquire_memory_image() {
+    [[ -n "$MEMORY_DUMPER" ]] || return 0
+    log_section "0a. Full Memory Image"
+    local image="${RAW_DIR}/memory.lime"
+    if "$MEMORY_DUMPER" "$image"; then
+        log_info "Memory image: ${image}"
+        echo "Full memory image: ${image} (tool: ${MEMORY_DUMPER})" >> "$REPORT_FILE"
+    else
+        log_warn "Memory acquisition failed (needs root; kernel lockdown can block it)"
+        echo "Full memory image: FAILED (tool: ${MEMORY_DUMPER})" >> "$REPORT_FILE"
+    fi
+}
+
+collect_volatile() {
+    log_section "0. Volatile (In-Memory) Data"
+    section_header "0. VOLATILE (IN-MEMORY) DATA"
+    local vdir="${RAW_DIR}/volatile"
+    mkdir -p "$vdir"
+
+    # In-memory logs: kernel ring buffer and the journal of the running boot
+    dmesg -T > "${vdir}/dmesg.txt" 2>/dev/null
+    if command -v journalctl &>/dev/null; then
+        journalctl -b --no-pager -o short-iso-precise 2>/dev/null | gzip > "${vdir}/journal_current_boot.log.gz"
+        [[ -d /run/log/journal ]] && cp -a /run/log/journal "${vdir}/run_log_journal" 2>/dev/null
+    fi
+
+    # Raw network and kernel state
+    ss -tunap > "${vdir}/sockets.txt" 2>/dev/null
+    cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 > "${vdir}/proc_net.txt" 2>/dev/null
+    ip neigh show > "${vdir}/arp.txt" 2>/dev/null
+    ip route show table all > "${vdir}/routes.txt" 2>/dev/null
+    cat /proc/modules > "${vdir}/kernel_modules.txt" 2>/dev/null
+    cat /proc/mounts > "${vdir}/mounts.txt" 2>/dev/null
+    cat /proc/meminfo > "${vdir}/meminfo.txt" 2>/dev/null
+    ls -la /dev/shm > "${vdir}/dev_shm.txt" 2>/dev/null
+    command -v lsof &>/dev/null && lsof -nP > "${vdir}/open_files.txt" 2>/dev/null
+    command -v w &>/dev/null && w > "${vdir}/logged_in.txt" 2>/dev/null
+
+    # Per-process view straight from /proc
+    csv_header "volatile_processes.csv" "pid,ppid,uid,exe,exe_deleted,exe_sha256,rwx_anon_regions,ld_preload,command_line"
+    csv_header "volatile_deleted_open_files.csv" "pid,fd,target"
+    local p pid ppid uid exe deleted hash rwx preload cmd fd target flagged=0
+    {
+        echo "[Processes needing review: deleted executable, writable+executable anonymous memory, or LD_PRELOAD]"
+        for p in /proc/[0-9]*; do
+            pid=${p#/proc/}
+            [[ "$pid" == "$$" || "$pid" == "$BASHPID" ]] && continue
+            [[ -r "$p/status" ]] || continue
+            ppid=$(awk '/^PPid:/{print $2}' "$p/status" 2>/dev/null)
+            uid=$(awk '/^Uid:/{print $2}' "$p/status" 2>/dev/null)
+            exe=$(readlink "$p/exe" 2>/dev/null)
+            deleted=no; [[ "$exe" == *" (deleted)" ]] && deleted=yes
+            hash=""; [[ -n "$exe" ]] && hash=$(sha256sum "$p/exe" 2>/dev/null | cut -d' ' -f1)
+            rwx=$(awk '$2 ~ /^rwx/ && ($6 == "" || $6 ~ /^\[heap|^\[stack|memfd:|\/dev\/shm/)' "$p/maps" 2>/dev/null | wc -l)
+            preload=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^LD_PRELOAD=//p')
+            cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+            csv_row "$pid" "$ppid" "$uid" "$exe" "$deleted" "$hash" "$rwx" "$preload" "$cmd" >> "${CSV_DIR}/volatile_processes.csv"
+            if [[ $deleted == yes || $rwx -gt 0 || -n $preload ]]; then
+                flagged=$((flagged+1))
+                echo "  PID=$pid UID=$uid DELETED=$deleted RWX=$rwx PRELOAD=${preload:-none} EXE=$exe CMD=$cmd"
+            fi
+            for fd in "$p"/fd/*; do
+                target=$(readlink "$fd" 2>/dev/null)
+                [[ "$target" == *" (deleted)" ]] && csv_row "$pid" "${fd##*/}" "$target" >> "${CSV_DIR}/volatile_deleted_open_files.csv"
+            done
+        done
+        echo "  Flagged processes: $flagged (JIT runtimes such as Java or Node can be legitimate)"
+        echo ""
+        echo "[Kernel taint flag (0 = clean)]"
+        echo "  $(cat /proc/sys/kernel/tainted 2>/dev/null)"
+        echo ""
+        echo "[/etc/ld.so.preload]"
+        sed 's/^/  /' /etc/ld.so.preload 2>/dev/null || echo "  not present"
+        echo ""
+        echo "Raw in-memory data: ${vdir}"
+    } >> "$REPORT_FILE"
+}
+
 # ─── SYSTEM INSTALLATION DATE ───────────────────────────────────────────────
 get_install_date() {
     log_section "Detecting System Installation Date"
@@ -217,10 +321,16 @@ collect_auth_logs() {
     # Successful logins
     csv_header "auth_successful_logins.csv" "timestamp,username,source_ip,terminal,pid,status"
     {
-        echo "[Successful Logins — last 10000 entries]"
-        last_all last /var/log/wtmp -F | awk '{
-            printf "%-20s %-15s %-20s %-15s %s\n", $1, $3, $4" "$5" "$6" "$7, $2, $8
-        }' | tee >(awk 'NF{print "\""$1"\",\""$2"\",\""$3"\",\""$4"\",\"\",\"success\""}' >> "${CSV_DIR}/auth_successful_logins.csv") | awk 'NR<=200'
+        echo "[Successful Logins — newest 200]"
+        last_all last /var/log/wtmp -F -i | \
+        awk "$AWK_CSV"'
+        $1!="reboot" && $1!="shutdown" && $1!="runlevel" {
+            ip = ($3 ~ /^[0-9a-fA-F.:]+$/ && $3 ~ /[.:]/) ? $3 : ""
+            start = ip=="" ? 3 : 4
+            ts=$start" "$(start+1)" "$(start+2)" "$(start+3)" "$(start+4)
+            printf "  %-25s %-15s %-20s %s\n", ts, $1, ip, $2
+            print csv(ts)","csv($1)","csv(ip)","csv($2)","csv("")","csv("success") >> "/dev/fd/3"
+        }' 3>> "${CSV_DIR}/auth_successful_logins.csv" | awk 'NR<=200'
     } >> "$REPORT_FILE"
 
     # Failed logins
@@ -257,19 +367,28 @@ collect_auth_logs() {
     {
         echo ""
         echo "[SSH Login Activity]"
-        auth_stream | grep -i "sshd\|ssh2" 2>/dev/null | grep -i "accepted\|failed\|disconnect\|invalid" | \
-        awk '{
-            ts=$1" "$2" "$3; event="unknown"; user="unknown"; ip="unknown"
-            if($0 ~ /Accepted/) event="ACCEPTED"
-            if($0 ~ /Failed/)   event="FAILED"
-            if($0 ~ /Invalid/)  event="INVALID"
-            if($0 ~ /Disconnect/) event="DISCONNECT"
-            for(i=1;i<=NF;i++){
-                if($i=="for"||$i=="user") user=$(i+1)
-                if($i=="from") ip=$(i+1)
+        auth_stream | grep -E "sshd" | grep -Ei "accepted|failed|disconnect|invalid" | \
+        awk "$AWK_CSV"'
+        {
+            ts = ($1 ~ /^[0-9][0-9][0-9][0-9]-/) ? $1 : $1" "$2" "$3
+            event="OTHER"; user=""; ip=""; port=""; key=""
+            if($0 ~ /Accepted /) event="ACCEPTED"
+            else if($0 ~ /Failed /) event="FAILED"
+            else if($0 ~ /[Ii]nvalid user/) event="INVALID"
+            else if($0 ~ /[Dd]isconnect/) event="DISCONNECT"
+            if(match($0, /(for|[Ii]nvalid user|authenticating user|Disconnected from user) (invalid user )?[^ ]+ (from |[0-9a-fA-F.:]+ port)/)) {
+                n=split(substr($0,RSTART,RLENGTH), w, " ")
+                user = (w[n]=="from") ? w[n-1] : w[n-2]
             }
+            for(i=1;i<NF;i++){
+                if($i=="from" && $(i+1) ~ /^[0-9a-fA-F.:]+$/) ip=$(i+1)
+                if($i=="user" && $(i+3)=="port") ip=$(i+2)
+                if($i=="port") { port=$(i+1); gsub(/[^0-9]/,"",port) }
+            }
+            if(match($0, /SHA256:[A-Za-z0-9+\/=]+/)) key=substr($0,RSTART,RLENGTH)
             printf "[%s] %-12s User=%-20s IP=%s\n", ts, event, user, ip
-        }' | tee >(awk '{print "\""$1" "$2" "$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\"\""}' >> "${CSV_DIR}/ssh_logins.csv") | tail -n "$REPORT_LIMIT"
+            print csv(ts)","csv(event)","csv(user)","csv(ip)","csv(port)","csv(key) >> "/dev/fd/3"
+        }' 3>> "${CSV_DIR}/ssh_logins.csv" | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 
     # Sudo usage
@@ -277,15 +396,17 @@ collect_auth_logs() {
     {
         echo ""
         echo "[Sudo Command Usage]"
-        auth_stream | grep "sudo:" 2>/dev/null | \
-        awk '{
-            ts=$1" "$2" "$3; user="?"; cmd="?"
-            for(i=1;i<=NF;i++){
-                if($i ~ /^TTY=/) tty=$i
-                if($i == "COMMAND=") cmd=substr($0, index($0,"COMMAND="))
-            }
-            print "["ts"]", $0
-        }' | tee >(awk '{print "\""$1" "$2" "$3"\",\""$5"\",\"\",\""substr($0, index($0,"COMMAND")+8)"\",\"\",\"\""}' >> "${CSV_DIR}/sudo_usage.csv") | tail -n "$REPORT_LIMIT"
+        auth_stream | grep -E "sudo(\[[0-9]+\])?: .*COMMAND=" | \
+        awk "$AWK_CSV"'
+        function field(name,   v) { if(match($0, name "=[^;]*")) { v=substr($0,RSTART+length(name)+1,RLENGTH-length(name)-1); sub(/ +$/,"",v) } return v }
+        {
+            ts = ($1 ~ /^[0-9][0-9][0-9][0-9]-/) ? $1 : $1" "$2" "$3
+            user=""; if(match($0, /sudo(\[[0-9]+\])?: +[^ ]+ :/)) { n=split(substr($0,RSTART,RLENGTH), w, " "); user=w[2] }
+            cmd=substr($0, index($0,"COMMAND=")+8)
+            status="allowed"; if($0 ~ /NOT in sudoers|incorrect password|command not allowed|authentication failure/) status="denied"
+            printf "[%s] %s\n", ts, $0
+            print csv(ts)","csv(user)","csv(field("USER"))","csv(cmd)","csv(field("TTY"))","csv(status) >> "/dev/fd/3"
+        }' 3>> "${CSV_DIR}/sudo_usage.csv" | tail -n "$REPORT_LIMIT"
     } >> "$REPORT_FILE"
 }
 
@@ -299,17 +420,20 @@ collect_system_logs() {
     {
         echo "[Kernel Ring Buffer — Notable Events]"
         dmesg --time-format iso 2>/dev/null | grep -E -i "error|warn|fail|oops|panic|killed|oom|hardware|usb|eth|nvme|sda|segfault|call trace" | \
-        awk '{
-            ts=$1; level="INFO"
-            if($0 ~ /error|Error/) level="ERROR"
-            if($0 ~ /warn|Warn/)   level="WARN"
-            if($0 ~ /fail|Fail/)   level="FAIL"
-            if($0 ~ /panic|Panic/) level="CRITICAL"
-            printf "[%s] [%-8s] %s\n", ts, level, substr($0, index($0,$3))
-        }' | tee >(awk -F'\t' '{print "\""$1"\",\""$2"\",\"\",\""$3"\""}' >> "${CSV_DIR}/kernel_events.csv") | tail -n "$REPORT_LIMIT"
+        awk "$AWK_CSV"'
+        {
+            ts=$1; msg=substr($0, length($1)+2); low=tolower(msg); level="INFO"; sub_sys=""
+            if(low ~ /warn/)  level="WARN"
+            if(low ~ /fail/)  level="FAIL"
+            if(low ~ /error/) level="ERROR"
+            if(low ~ /panic|oops/) level="CRITICAL"
+            if(match(msg, /^[A-Za-z0-9_ .-]+:/)) sub_sys=substr(msg,1,RLENGTH-1)
+            printf "[%s] [%-8s] %s\n", ts, level, msg
+            print csv(ts)","csv(level)","csv(sub_sys)","csv(msg) >> "/dev/fd/3"
+        }' 3>> "${CSV_DIR}/kernel_events.csv" | tail -n "$REPORT_LIMIT"
 
         echo ""
-        echo "[SystemD Journal — Critical/Error (last 1000 entries)]"
+        echo "[SystemD Journal — Critical/Error (newest entries)]"
         if command -v journalctl &>/dev/null; then
             journalctl -p err..emerg --no-pager --output=short-iso 2>/dev/null | tail -n "$REPORT_LIMIT" | \
             awk '{
@@ -334,16 +458,22 @@ collect_system_logs() {
         echo ""
         echo "[Service Start/Stop Events (journald)]"
         if command -v journalctl &>/dev/null; then
-            journalctl --no-pager -o short-iso 2>/dev/null | \
-            grep -E "Started|Stopped|Failed|Starting|Stopping|systemd\[1\]" | \
-            awk '{
-                ts=$1; unit="unknown"; event="unknown"
-                if($0 ~ /Started/)  event="STARTED"
-                if($0 ~ /Stopped/)  event="STOPPED"
-                if($0 ~ /Failed/)   event="FAILED"
-                if($0 ~ /Starting/) event="STARTING"
-                print "["ts"]", event, substr($0, index($0,$4))
-            }' | tee >(awk '{print "\""$1"\",\""$3"\",\""$2"\",\"\",\"\""}' >> "${CSV_DIR}/service_events.csv") | tail -n "$REPORT_LIMIT"
+            journalctl --no-pager -o short-iso _PID=1 2>/dev/null | \
+            awk "$AWK_CSV"'
+            match($0, /: (Started|Stopped|Starting|Stopping|Failed to start) |: [^ ]+: (Failed with result|Main process exited)/) {
+                ts=$1; msg=substr($0, index($0,$4)); unit=""; event="OTHER"; code=""
+                if(msg ~ /^Started /) event="STARTED"
+                else if(msg ~ /^Stopped /) event="STOPPED"
+                else if(msg ~ /^Starting /) event="STARTING"
+                else if(msg ~ /^Stopping /) event="STOPPING"
+                else if(msg ~ /Fail/) event="FAILED"
+                else event="EXITED"
+                if(match(msg, /[^ ]+\.(service|socket|timer|mount|target)/)) unit=substr(msg,RSTART,RLENGTH)
+                else { unit=msg; sub(/^(Started|Stopped|Starting|Stopping|Failed to start) /,"",unit); sub(/\.+$/,"",unit) }
+                if(match(msg, /status=[0-9]+/)) code=substr(msg,RSTART+7,RLENGTH-7)
+                print "["ts"]", event, msg
+                print csv(ts)","csv(unit)","csv(event)","csv("1")","csv(code) >> "/dev/fd/3"
+            }' 3>> "${CSV_DIR}/service_events.csv" | tail -n "$REPORT_LIMIT"
         fi
     } >> "$REPORT_FILE"
 }
@@ -552,14 +682,19 @@ collect_network_logs() {
     {
         echo "[Active Network Connections]"
         if command -v ss &>/dev/null; then
-            ss -tulpn 2>/dev/null | awk '
-            NR>1 {
-                proto=$1; state=$2; local=$5; remote=$6; proc=$7
-                split(local,la,":"); split(remote,ra,":")
-                printf "  %-6s %-20s:%-8s %-20s:%-8s %-15s %s\n", proto, la[1], la[length(la)], ra[1], ra[length(ra)], state, proc
-            }' | tee >(awk '{print "\""$1"\",\""$2"\",\""$3"\",\""$4"\",\""$5"\",\""$6"\",\"\",\""$7"\""}' >> "${CSV_DIR}/active_connections.csv")
+            ss -tunapH 2>/dev/null | \
+            awk "$AWK_CSV"'
+            function port(a){ sub(/.*:/,"",a); return a }
+            function addr(a){ sub(/:[^:]*$/,"",a); return a }
+            {
+                pid=""; name=""
+                if(match($0, /pid=[0-9]+/)) pid=substr($0,RSTART+4,RLENGTH-4)
+                if(match($0, /\(\("[^"]+"/)) name=substr($0,RSTART+3,RLENGTH-4)
+                printf "  %-5s %-12s %-40s %-40s %s\n", $1, $2, $5, $6, name (pid=="" ? "" : "/" pid)
+                print csv($1)","csv(addr($5))","csv(port($5))","csv(addr($6))","csv(port($6))","csv($2)","csv(pid)","csv(name) >> "/dev/fd/3"
+            }' 3>> "${CSV_DIR}/active_connections.csv"
         else
-            netstat -tulpn 2>/dev/null | awk 'NR>2{print "  "$0}'
+            netstat -tunap 2>/dev/null | awk 'NR>2{print "  "$0}'
         fi
 
         echo ""
@@ -713,15 +848,18 @@ collect_process_logs() {
     csv_header "processes.csv" "pid,ppid,user,cpu,mem,start_time,command"
     {
         echo "[All Running Processes]"
-        ps auxf 2>/dev/null | \
-        awk '
-        NR==1{print "  "sprintf("%-8s %-8s %-15s %-6s %-6s %-20s %s", "PID","PPID","USER","%CPU","%MEM","STARTED","COMMAND"); next}
-        {printf "  %-8s %-8s %-15s %-6s %-6s %-20s %s\n", $2, $3, $1, $3, $4, $9, substr($0,index($0,$11))}
-        ' | head -200 | \
-        tee >(awk 'NR>1{print "\""$1"\",\""$2"\",\""$3"\",\""$4"\",\""$5"\",\""$6"\",\""substr($0,index($0,$7))"\""}' >> "${CSV_DIR}/processes.csv")
+        ps auxfww 2>/dev/null | sed 's/^/  /'
+        ps -eo pid=,ppid=,user:32=,pcpu=,pmem=,lstart=,args= 2>/dev/null | \
+        awk "$AWK_CSV"'
+        {
+            start=$6" "$7" "$8" "$9" "$10
+            cmd=$0; for(i=1;i<=10;i++) sub(/^ *[^ ]+/,"",cmd); sub(/^ +/,"",cmd)
+            print csv($1)","csv($2)","csv($3)","csv($4)","csv($5)","csv(start)","csv(cmd)
+        }' >> "${CSV_DIR}/processes.csv"
 
         echo ""
         echo "[Systemd Timers]"
+
         systemctl list-timers --all --no-pager 2>/dev/null | awk '{print "  "$0}' | head -50
 
         echo ""
@@ -795,13 +933,36 @@ EOF
 }
 
 # ─── MAIN ───────────────────────────────────────────────────────────────────
+usage() {
+    echo "Usage: sudo $0 [--memory-dumper /path/to/avml] [--no-icons]"
+}
+
+hash_evidence() {
+    ( cd "$OUTPUT_DIR" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
+    log_info "Hashes  : ${OUTPUT_DIR}/SHA256SUMS"
+}
+
 main() {
+    while (( $# )); do
+        case "$1" in
+            --memory-dumper)
+                MEMORY_DUMPER="${2:-}"
+                [[ -x "$MEMORY_DUMPER" ]] || { echo "Memory dumper is not executable: ${MEMORY_DUMPER}" >&2; exit 2; }
+                shift 2 ;;
+            --no-icons) USE_ICONS=0; shift ;;
+            -h|--help)  usage; exit 0 ;;
+            *)          usage >&2; exit 2 ;;
+        esac
+    done
+
     # Check root
     if [[ $EUID -ne 0 ]]; then
         log_warn "Not running as root — some logs may be inaccessible. Re-run with sudo for full coverage."
     fi
 
     setup
+    acquire_memory_image
+    collect_volatile
     get_install_date
     collect_system_info
     collect_auth_logs
@@ -820,6 +981,7 @@ main() {
     log_info "Report  : ${REPORT_FILE}"
     log_info "CSVs    : ${CSV_DIR}/"
     log_info "Summary : ${SUMMARY_FILE}"
+    hash_evidence
     echo ""
     echo -e "${YELLOW}[!] Compress and hash the output for chain of custody:${NC}"
     echo "    tar -czf forensic_${HOSTNAME_VAL}_${TIMESTAMP}.tar.gz ${OUTPUT_DIR}/"
