@@ -89,7 +89,7 @@ function Get-UtcNow { [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'") }
 # Save one set of objects as CSV
 function Save-Table {
     param($Data, [string]$FileName, [string]$Title)
-    $rows = @($Data)
+    $rows = @($Data | Where-Object { $null -ne $_ })
     if ($rows.Count -gt 0) {
         $rows | Export-Csv (Join-Path $CsvDir $FileName) -NoTypeInformation -Encoding UTF8
     }
@@ -521,8 +521,12 @@ function Get-SystemLogs {
         }
     }
 
-    # Driver/Hardware errors
-    Export-Events -LogName "System" -EventIds @(51,52,11,15,55) `
+    # Driver/Hardware errors. Kernel-General and Kernel-Processor-Power reuse
+    # these IDs, so the query must name the storage providers
+    $storage = "disk","Ntfs","Microsoft-Windows-Ntfs","volmgr","volsnap","stornvme","storahci"
+    $byName  = ($storage | ForEach-Object { "@Name='$_'" }) -join " or "
+    $diskXml = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[$byName] and (EventID=7 or EventID=11 or EventID=15 or EventID=51 or EventID=52 or EventID=55)]]</Select></Query></QueryList>"
+    Export-Events -LogName "System" -FilterXml $diskXml `
         -CsvFileName "03d_disk_driver_errors.csv" -SectionTitle "Disk/Driver Errors" -ParseBlock {
         param($e)
         [PSCustomObject]@{
@@ -558,9 +562,10 @@ function Get-ApplicationLogs {
             TimeCreated   = (ConvertTo-UtcString $e.TimeCreated)
             EventId       = $e.Id
             EventDesc     = if($e.Id -eq 1000){"App Crash"}elseif($e.Id -eq 1001){"Crash Report Queued"}else{"Hang"}
-            Application   = if($e.Properties.Count -gt 0) { $e.Properties[0].Value } else { "Unknown" }
-            Version       = if($e.Properties.Count -gt 1) { $e.Properties[1].Value } else { "Unknown" }
-            FaultModule   = if($e.Properties.Count -gt 3) { $e.Properties[3].Value } else { "Unknown" }
+            Application   = $e.Properties[$(if($e.Id -eq 1001){5}else{0})].Value
+            Version       = $e.Properties[$(if($e.Id -eq 1001){6}else{1})].Value
+            FaultModule   = $e.Properties[3].Value
+            ReportType    = if($e.Id -eq 1001) { $e.Properties[2].Value } else { "" }
         }
     }
 }
@@ -646,7 +651,7 @@ function Get-NetworkLogs {
     Write-Log "Collecting network connections"
     $connections = Get-NetTCPConnection -ErrorAction SilentlyContinue | ForEach-Object {
         $proc = try { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name } catch { "Unknown" }
-        $stateDesc = switch($_.State){ "Established"{"ESTABLISHED"} "Listen"{"LISTEN"} "TimeWait"{"TIME_WAIT"} "CloseWait"{"CLOSE_WAIT"} default{$_.State} }
+        $stateDesc = switch($_.State){ "Established"{"ESTABLISHED"} "Listen"{"LISTEN"} "TimeWait"{"TIME_WAIT"} "CloseWait"{"CLOSE_WAIT"} default{"$_"} }
         [PSCustomObject]@{
             LocalAddress   = $_.LocalAddress
             LocalPort      = $_.LocalPort
@@ -763,17 +768,22 @@ function Get-DefenderLogs {
         $desc = switch($e.Id){
             1006 {"Malware Detected"}   1007 {"Malware Action Taken"} 1008 {"Malware Action Failed"}
             1009 {"Quarantine Restored"} 1010 {"Quarantine Restore Failed"} 1011 {"History Delete"}
-            1012 {"History Delete Failed"} 1116 {"Platform Warning (Malware)"} 1117 {"Malware Action Platform"}
-            1118 {"Antimalware Expired"} 1119 {"Critical Error"} default {"Defender Event"} }
+            1012 {"History Delete Failed"} 1116 {"Malware Detected"} 1117 {"Protective Action Taken"}
+            1118 {"Protective Action Failed"} 1119 {"Protective Action Critically Failed"} default {"Defender Event"} }
+        $xml = Format-EventXml $e
+        if (-not $xml) { return }
+        $data = @{}
+        foreach ($d in $xml.Event.EventData.Data) { if ($d.Name) { $data[$d.Name] = $d.'#text' } }
         [PSCustomObject]@{
             TimeCreated  = (ConvertTo-UtcString $e.TimeCreated)
             EventId      = $e.Id
             EventDesc    = $desc
-            ThreatName   = if($e.Properties.Count -gt 7) { $e.Properties[7].Value } else { "Unknown" }
-            SeverityName = if($e.Properties.Count -gt 9) { $e.Properties[9].Value } else { "Unknown" }
-            ActionName   = if($e.Properties.Count -gt 14) { $e.Properties[14].Value } else { "Unknown" }
-            Path         = if($e.Properties.Count -gt 21) { $e.Properties[21].Value } else { "Unknown" }
-            User         = if($e.Properties.Count -gt 24) { $e.Properties[24].Value } else { "Unknown" }
+            ThreatName   = $data["Threat Name"]
+            SeverityName = $data["Severity Name"]
+            ActionName   = $data["Action Name"]
+            Path         = $data["Path"]
+            Process      = $data["Process Name"]
+            User         = $data["Detection User"]
         }
     }
 }
@@ -836,7 +846,7 @@ function Get-USBLogs {
     try {
         $usbKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR"
         if (Test-Path $usbKey) {
-            $usbDevices = Get-ChildItem $usbKey -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            $usbDevices = Get-ChildItem $usbKey -ErrorAction SilentlyContinue | Get-ChildItem -ErrorAction SilentlyContinue | ForEach-Object {
                 $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
                 [PSCustomObject]@{
                     DeviceKey    = $_.Name
@@ -1297,6 +1307,7 @@ function Write-Summary {
   Install Date : $($script:InstallDate)
   Collected    : $(Get-UtcNow)
   Analyst      : $env:USERNAME
+  Run As Admin : $isAdmin$(if (-not $isAdmin) { "  *** INCOMPLETE: Security log (logons, process creation) not collected ***" })
 ================================================================================
 
 OUTPUT FILES:
