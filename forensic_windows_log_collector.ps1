@@ -59,6 +59,7 @@ function Get-Icon {
     $code = switch -Regex ($Title) {
         "VOLATILE|MEMORY"     { 0x1F9E0; break }
         "INSTALL DATE|INSTALLATION" { 0x1F4C5; break }
+        "PERSISTENCE"         { 0x1F6AA; break }
         "BROWSER"             { 0x1F9ED; break }
         "SECURITY|DEFENDER"   { 0x1F6E1; break }
         "NETWORK|RDP"         { 0x1F310; break }
@@ -1289,6 +1290,290 @@ function Get-BrowserArtifacts {
     }
 }
 
+# --- 16. PERSISTENCE & BACKDOOR CHECKS --------------------------------------
+# Command lines worth a second look when they appear in something that runs by itself
+$script:SuspectCommand = '(?i)\s-e(nc?|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|FromBase64String|DownloadString|DownloadFile|Invoke-Expression|\bIEX\b|\bmshta(\.exe)?\b|regsvr32.*/i:\s*http|rundll32.*javascript:|-w(indowstyle)?\s+hidden|\\Windows\\Temp\\|\\AppData\\Local\\Temp\\|\\Users\\Public\\|\\\$Recycle\.Bin\\'
+
+# The program or library a command line starts, as a full path when it can be found
+function Get-CommandTarget {
+    param([string]$Command)
+    $text = [Environment]::ExpandEnvironmentVariables($Command).Trim()
+    if (-not $text) { return "" }
+    $text = $text -replace '^\\\?\?\\', '' -replace '^\\?SystemRoot\\', "$env:SystemRoot\" -replace '^System32\\', "$env:SystemRoot\System32\"
+    if ($text -match '^"([^"]+)"') { $path = $Matches[1] }
+    elseif ($text -match '^(.+?\.(exe|dll|sys|com|scr|bat|cmd|ps1|vbs|js|lnk))(\s|,|$)') { $path = $Matches[1] }
+    else { $path = ($text -split '[\s,]')[0] }
+    if ($path -notmatch '[\\/]') {
+        foreach ($dir in "$env:SystemRoot\System32", $env:SystemRoot) {
+            foreach ($name in $path, "$path.exe", "$path.dll") {
+                $candidate = Join-Path $dir $name
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+        }
+    }
+    return $path
+}
+
+# Record one persistence entry. FlaggedOnly keeps ordinary services and tasks out
+function Add-Persistence {
+    param([string]$Category, [string]$Location, [string]$Name, [string]$Value,
+          [string]$Target, [string[]]$Reasons, [switch]$CheckFile, [switch]$FlaggedOnly)
+    $why = @($Reasons | Where-Object { $_ })
+    if ($Value -match $script:SuspectCommand) { $why += "suspicious command" }
+    $hash = ""; $signature = ""; $modified = ""
+    if ($Target -and (Test-Path -LiteralPath $Target -PathType Leaf)) {
+        $info = $script:FileInfoCache[$Target]
+        if (-not $info) {
+            $info = @{
+                Hash      = (Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash
+                Signature = [string](Get-AuthenticodeSignature -LiteralPath $Target).Status
+                Modified  = ConvertTo-UtcString (Get-Item -LiteralPath $Target -Force).LastWriteTime
+            }
+            $script:FileInfoCache[$Target] = $info
+        }
+        $hash = $info.Hash; $signature = $info.Signature; $modified = $info.Modified
+        if ($CheckFile -and $Target -match '\.(exe|dll|sys|com|scr)$' -and $signature -ne "Valid") {
+            $why += "binary without a valid signature ($signature)"
+        }
+    }
+    if ($FlaggedOnly -and -not $why.Count) { return }
+    $script:Persistence.Add([PSCustomObject]@{
+        Category      = $Category
+        Location      = $Location
+        Name          = Protect-Cell $Name
+        Value         = Protect-Cell $Value
+        Target        = Protect-Cell $Target
+        SHA256        = $hash
+        Signature     = $signature
+        ModifiedUtc   = $modified
+        ReviewReasons = ($why -join "; ")
+    })
+}
+
+# All values of a registry key as name/value pairs
+function Get-RegistryValues {
+    param([string]$Path)
+    $key = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if (-not $key) { return }
+    foreach ($name in $key.GetValueNames()) {
+        [PSCustomObject]@{ Name = $name; Value = (@($key.GetValue($name)) -join " ") }
+    }
+}
+
+# HKLM plus the hive of every user who is currently loaded. Other users' hives
+# are not mounted because mounting one writes to it.
+function Get-PersistenceRegistry {
+    $roots = @("HKLM:\SOFTWARE", "HKLM:\SOFTWARE\WOW6432Node")
+    foreach ($sid in (Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue).PSChildName) {
+        if ($sid -match '^S-1-(5-21|12-1)-[\d-]+$') { $roots += "Registry::HKEY_USERS\$sid\SOFTWARE" }
+    }
+    foreach ($root in $roots) {
+        foreach ($sub in "Run", "RunOnce", "RunOnceEx", "Policies\Explorer\Run") {
+            $path = "$root\Microsoft\Windows\CurrentVersion\$sub"
+            foreach ($v in (Get-RegistryValues $path)) {
+                Add-Persistence "Run key" $path $v.Name $v.Value (Get-CommandTarget $v.Value) -CheckFile
+            }
+        }
+
+        # Winlogon: only the stock shell and userinit are expected
+        $path = "$root\Microsoft\Windows NT\CurrentVersion\Winlogon"
+        foreach ($v in (Get-RegistryValues $path | Where-Object { $_.Name -in "Shell", "Userinit", "Taskman", "AppSetup" })) {
+            $stock = ($v.Name -eq "Shell" -and $v.Value -match '^explorer\.exe$') -or
+                     ($v.Name -eq "Userinit" -and $v.Value -match '^[A-Z]:\\Windows\\system32\\userinit\.exe,?$')
+            $why = if (-not $stock -and $v.Value) { "non-default Winlogon $($v.Name)" }
+            Add-Persistence "Winlogon" $path $v.Name $v.Value (Get-CommandTarget $v.Value) $why
+        }
+
+        # A debugger or monitor process runs instead of, or after, the named program
+        $ifeo = "$root\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+        foreach ($key in (Get-ChildItem -LiteralPath $ifeo -ErrorAction SilentlyContinue)) {
+            foreach ($v in (Get-RegistryValues $key.PSPath | Where-Object { $_.Name -eq "Debugger" })) {
+                Add-Persistence "Image File Execution Options" "$ifeo\$($key.PSChildName)" $v.Name $v.Value (Get-CommandTarget $v.Value) "program launch is redirected" -CheckFile
+            }
+        }
+        $exit = "$root\Microsoft\Windows NT\CurrentVersion\SilentProcessExit"
+        foreach ($key in (Get-ChildItem -LiteralPath $exit -ErrorAction SilentlyContinue)) {
+            foreach ($v in (Get-RegistryValues $key.PSPath | Where-Object { $_.Name -eq "MonitorProcess" })) {
+                Add-Persistence "SilentProcessExit" "$exit\$($key.PSChildName)" $v.Name $v.Value (Get-CommandTarget $v.Value) "runs when a program exits" -CheckFile
+            }
+        }
+
+        # DLLs forced into every program that loads user32
+        $path = "$root\Microsoft\Windows NT\CurrentVersion\Windows"
+        foreach ($v in (Get-RegistryValues $path | Where-Object { $_.Name -eq "AppInit_DLLs" -and $_.Value.Trim() })) {
+            Add-Persistence "AppInit DLL" $path $v.Name $v.Value (Get-CommandTarget $v.Value) "DLL injected into programs" -CheckFile
+        }
+
+        foreach ($key in (Get-ChildItem -LiteralPath "$root\Microsoft\Active Setup\Installed Components" -ErrorAction SilentlyContinue)) {
+            $stub = [string]$key.GetValue("StubPath")
+            if ($stub) { Add-Persistence "Active Setup" $key.Name "StubPath" $stub (Get-CommandTarget $stub) -CheckFile -FlaggedOnly }
+        }
+    }
+
+    foreach ($v in (Get-RegistryValues "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls")) {
+        Add-Persistence "AppCert DLL" "Session Manager\AppCertDlls" $v.Name $v.Value (Get-CommandTarget $v.Value) "DLL injected into new processes" -CheckFile
+    }
+    # Password filters and authentication packages load inside LSASS
+    $lsa = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
+    $stockPackages = "msv1_0", "scecli", "rassfm", "kerberos", "schannel", "wdigest", "tspkg", "pku2u", "cloudap", "livessp", '""'
+    foreach ($v in (Get-RegistryValues $lsa | Where-Object { $_.Name -in "Security Packages", "Authentication Packages", "Notification Packages" })) {
+        foreach ($package in ($v.Value -split '\s+' | Where-Object { $_ })) {
+            $why = if ($package -notin $stockPackages) { "non-default package loaded into LSASS" }
+            Add-Persistence "LSA package" $lsa $v.Name $package (Get-CommandTarget $package) $why -CheckFile
+        }
+    }
+    foreach ($v in (Get-RegistryValues "HKLM:\SOFTWARE\Microsoft\NetSh")) {
+        Add-Persistence "Netsh helper" "HKLM:\SOFTWARE\Microsoft\NetSh" $v.Name $v.Value (Get-CommandTarget $v.Value) -CheckFile
+    }
+    foreach ($key in (Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors" -ErrorAction SilentlyContinue)) {
+        $driver = [string]$key.GetValue("Driver")
+        if ($driver) { Add-Persistence "Print monitor" $key.Name "Driver" $driver (Get-CommandTarget $driver) -CheckFile }
+    }
+}
+
+# Accessibility programs can be started from the logon screen without signing in
+function Get-PersistenceAccessibility {
+    $cmdHash = (Get-FileHash -LiteralPath "$env:SystemRoot\System32\cmd.exe" -Algorithm SHA256).Hash
+    foreach ($name in "sethc", "utilman", "osk", "magnify", "narrator", "displayswitch", "atbroker") {
+        $path = "$env:SystemRoot\System32\$name.exe"
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $why = if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $cmdHash) { "replaced with a copy of cmd.exe" }
+        Add-Persistence "Accessibility binary" $path "$name.exe" "" $path $why -CheckFile
+    }
+}
+
+function Get-PersistenceFiles {
+    # Startup folders of every user and of all users
+    $folders = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
+    $profiles = @(Get-ChildItem -LiteralPath $UsersRoot -Directory -Force -ErrorAction SilentlyContinue)
+    $folders += $profiles | ForEach-Object { "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in $folders) {
+        foreach ($file in (Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "desktop.ini" })) {
+            $target = $file.FullName; $value = $file.FullName
+            if ($file.Extension -eq ".lnk" -and $shell) {
+                $link = $shell.CreateShortcut($file.FullName)   # reading does not save
+                if ($link.TargetPath) { $target = $link.TargetPath; $value = "$($link.TargetPath) $($link.Arguments)" }
+            }
+            Add-Persistence "Startup folder" $folder $file.Name $value $target "starts at logon; confirm it is expected" -CheckFile
+        }
+    }
+
+    # PowerShell profiles run each time PowerShell starts
+    $profileFiles = @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\profile.ps1",
+                      "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Microsoft.PowerShell_profile.ps1",
+                      "$env:ProgramFiles\PowerShell\7\profile.ps1")
+    foreach ($user in $profiles) {
+        foreach ($dir in "Documents\WindowsPowerShell", "Documents\PowerShell") {
+            foreach ($name in "profile.ps1", "Microsoft.PowerShell_profile.ps1") {
+                $profileFiles += "$($user.FullName)\$dir\$name"
+            }
+        }
+    }
+    foreach ($path in $profileFiles) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $text = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
+            $why = if ($text -match $script:SuspectCommand) { "suspicious command in profile" }
+            Add-Persistence "PowerShell profile" $path (Split-Path $path -Leaf) (Get-Text $text) $path $why
+        }
+    }
+
+    # OpenSSH server keys
+    $keyFiles = @("$env:ProgramData\ssh\administrators_authorized_keys")
+    $keyFiles += $profiles | ForEach-Object { "$($_.FullName)\.ssh\authorized_keys" }
+    foreach ($path in $keyFiles) {
+        foreach ($line in (Get-Content -LiteralPath $path -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\s*(#|$)') { continue }
+            $why = if ($path -like "*administrators_authorized_keys") { "key grants administrator access" } else { "key grants remote access" }
+            Add-Persistence "SSH authorized key" $path "" $line "" $why
+        }
+    }
+    $config = "$env:ProgramData\ssh\sshd_config"
+    foreach ($line in (Get-Content -LiteralPath $config -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*(AuthorizedKeysCommand|PermitEmptyPasswords\s+yes|ForceCommand|TrustedUserCAKeys)') {
+            Add-Persistence "SSH server setting" $config $Matches[1] $line.Trim() "" "changes who can log in"
+        }
+    }
+}
+
+# Permanent WMI subscriptions run code when an event occurs
+function Get-PersistenceWmi {
+    $ns = "root\subscription"
+    foreach ($filter in (Get-CimInstance -Namespace $ns -ClassName __EventFilter -ErrorAction SilentlyContinue)) {
+        Add-Persistence "WMI event filter" $ns $filter.Name $filter.Query ""
+    }
+    foreach ($consumer in (Get-CimInstance -Namespace $ns -ClassName __EventConsumer -ErrorAction SilentlyContinue)) {
+        $class = $consumer.CimClass.CimClassName
+        $value = switch ($class) {
+            "CommandLineEventConsumer"  { "$($consumer.ExecutablePath) $($consumer.CommandLineTemplate)" }
+            "ActiveScriptEventConsumer" { "$($consumer.ScriptFileName) $($consumer.ScriptText)" }
+            default                     { "" }
+        }
+        $why = if ($class -in "CommandLineEventConsumer", "ActiveScriptEventConsumer") { "WMI subscription runs a command or script" }
+        Add-Persistence "WMI $class" $ns $consumer.Name (Get-Text $value 2000) (Get-CommandTarget $value) $why
+    }
+    foreach ($binding in (Get-CimInstance -Namespace $ns -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue)) {
+        Add-Persistence "WMI binding" $ns "$($binding.Consumer.Name)" "filter $($binding.Filter.Name)" ""
+    }
+}
+
+# Only services and tasks with something to review; the full lists are in 13b and 06b
+function Get-PersistenceServicesAndTasks {
+    foreach ($service in (Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+        $target = Get-CommandTarget $service.PathName
+        Add-Persistence "Service" $service.StartName $service.Name $service.PathName $target -CheckFile -FlaggedOnly
+        # svchost services keep their real code in a DLL
+        if ($target -like "*\svchost.exe") {
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($service.Name)"
+            $dll = (Get-ItemProperty -LiteralPath "$key\Parameters" -Name ServiceDll -ErrorAction SilentlyContinue).ServiceDll
+            if (-not $dll) { $dll = (Get-ItemProperty -LiteralPath $key -Name ServiceDll -ErrorAction SilentlyContinue).ServiceDll }
+            if ($dll) { Add-Persistence "Service DLL" $key $service.Name $dll (Get-CommandTarget $dll) -CheckFile -FlaggedOnly }
+        }
+    }
+    foreach ($task in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        foreach ($action in $task.Actions) {
+            if (-not $action.Execute) { continue }
+            $value = "$($action.Execute) $($action.Arguments)"
+            Add-Persistence "Scheduled task" $task.TaskPath $task.TaskName $value (Get-CommandTarget $action.Execute) -CheckFile -FlaggedOnly
+        }
+    }
+}
+
+# Server-side scripts that pass request data to code execution
+function Get-PersistenceWebShells {
+    if ($SkipLargeScans) { return }
+    $root = "$env:SystemDrive\inetpub\wwwroot"
+    if (-not (Test-Path -LiteralPath $root)) { return }
+    $pattern = '(?i)(eval|assert|system|exec|shell_exec|passthru)\s*\([^;]*(\$_(GET|POST|REQUEST|COOKIE)|base64_decode)|eval\s*\(\s*Request|Process\.Start\([^;]*Request|ProcessStartInfo[^;]*Request|WScript\.Shell'
+    Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -match '^\.(aspx|ashx|asmx|asp|php|jsp|cshtml)$' -and $_.Length -lt 2MB } |
+        ForEach-Object {
+            $hit = Select-String -LiteralPath $_.FullName -Pattern $pattern | Select-Object -First 1
+            if ($hit) { Add-Persistence "Web shell pattern" $_.DirectoryName $_.Name (Get-Text $hit.Line) $_.FullName "request data reaches code execution" }
+        }
+}
+
+function Get-PersistenceArtifacts {
+    Write-Section "16. PERSISTENCE & BACKDOOR CHECKS"
+    $script:Persistence   = New-Object System.Collections.Generic.List[object]
+    $script:FileInfoCache = @{}
+    foreach ($check in "Registry", "Accessibility", "Files", "Wmi", "ServicesAndTasks", "WebShells") {
+        Write-Log "Checking persistence: $check"
+        try { & "Get-Persistence$check" }
+        catch {
+            Add-Content -Path $ReportFile -Value "  [Persistence check $check failed: $($_.Exception.Message)]"
+            Write-Log "  Persistence check $check failed: $($_.Exception.Message)" "WARN"
+        }
+    }
+    Save-Table $script:Persistence "16_persistence.csv" "Persistence entries"
+    $review = @($script:Persistence | Where-Object { $_.ReviewReasons })
+    Add-Content -Path $ReportFile -Value "`n[Persistence entries needing review] $($review.Count)"
+    foreach ($row in $review) {
+        Add-Content -Path $ReportFile -Value "  [REVIEW] $($row.Category): $($row.Location) $($row.Name)`n      WHY: $($row.ReviewReasons)`n      $(Get-Text $row.Value)"
+    }
+    Write-Log "  -> $($review.Count) entries to review"
+}
+
 # --- SUMMARY REPORT ---------------------------------------------------------
 function Write-Summary {
     Write-Section "COLLECTION SUMMARY"
@@ -1448,6 +1733,7 @@ Get-UserAccountInfo
 Get-ProcessServiceSnapshot
 Get-InstalledSoftware
 Get-BrowserArtifacts
+Get-PersistenceArtifacts
 Write-Summary
 
 Write-Host ""

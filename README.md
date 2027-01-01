@@ -150,6 +150,26 @@ sudo ./forensic_linux_log_collector.sh --memory-dumper /media/usb/avml
 
 A memory image holds passwords and keys. Store it encrypted.
 
+## 🚪 Persistence and Backdoor Checks
+
+Both collectors list the places a backdoor can use to survive a reboot or let someone back in, and mark entries to review. This runs by default.
+
+| | Linux (`persistence.csv`) | Windows (`16_persistence.csv`) |
+|---|---|---|
+| Remote access | `authorized_keys` of every account, key-related `sshd_config` settings | OpenSSH authorized keys and key-related server settings |
+| Autostart | systemd units, init scripts, `rc.local`, cron, shell startup files, desktop autostart, MOTD, udev | `Run` keys, Startup folders, services, service DLLs, scheduled tasks, Active Setup, PowerShell profiles |
+| Hijacks | PAM, `sudoers` without password, `ld.so.preload` | Winlogon, Image File Execution Options, SilentProcessExit, AppInit/AppCert DLLs, LSA packages, netsh helpers, print monitors, accessibility binaries |
+| Other | web shell patterns, package verification (`modified_package_files.csv`) | WMI event subscriptions, IIS web shell patterns |
+
+Limits:
+
+- A `[REVIEW]` entry is a lead, not proof. Legitimate software and local customisation will appear.
+- An empty list does not prove the host is clean. Rootkits, firmware implants and unlisted techniques are not covered.
+- Files are listed and hashed, not copied.
+- Linux package verification can take several minutes; skip it with `--skip-package-verify`. An intruder with root can alter the package database.
+- Windows reads the registry of loaded users only. Other users' `Run` keys are not read, because mounting their hive would change it.
+- `-SkipLargeScans` skips the IIS web shell search.
+
 ## 🧭 Browser Artifacts (opt-in)
 
 Covers Chrome, Edge, Brave and Firefox (and Chromium on Linux). Off by default because this is personal data: make sure your written authorization covers it.
@@ -212,6 +232,8 @@ forensic_logs_<hostname>_<timestamp>/
 │   ├── audit_events.csv
 │   ├── recently_modified.csv
 │   ├── processes.csv
+│   ├── persistence.csv
+│   ├── modified_package_files.csv
 │   └── login_history_wtmp.csv
 └── raw/                                         # Reserved for future raw captures
 ```
@@ -261,7 +283,8 @@ ForensicLogs_<hostname>_<timestamp>/
 │   ├── 12c_autoruns.csv
 │   ├── 13a_processes.csv
 │   ├── 13b_services.csv
-│   └── 14_installed_software.csv
+│   ├── 14_installed_software.csv
+│   └── 16_persistence.csv
 └── RAW/
 ```
 
