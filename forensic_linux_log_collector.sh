@@ -17,6 +17,7 @@ MEMORY_DUMPER=""   # optional path to AVML for a full RAM image
 USE_ICONS=1
 BROWSER_ARTIFACTS=0   # opt-in: personal data
 IOC_FILE=""           # optional domains / extension IDs, one per line
+SKIP_PACKAGE_VERIFY=0
 [[ "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" =~ [Uu][Tt][Ff]-?8 ]] || USE_ICONS=0
 
 # ─── CONFIGURATION ──────────────────────────────────────────────────────────
@@ -56,6 +57,7 @@ section_icon() {
         *Security*)          echo "🛡️" ;;  *Application*) echo "📦" ;;
         *Network*)           echo "🌐" ;;  *Audit*)    echo "📋" ;;
         *Integrity*)         echo "🔍" ;;  *Process*)  echo "🧩" ;;
+        *Persistence*)       echo "🚪" ;;
         *Browser*)           echo "🧭" ;;  *Login*)    echo "👤" ;;  *Summary*)  echo "📊" ;;
         *)                   echo "📁" ;;
     esac
@@ -1327,6 +1329,231 @@ PYEOF
     log_info "Browser artifacts: ${CSV_DIR}/browser_*.csv"
 }
 
+# ─── 12. PERSISTENCE & BACKDOOR CHECKS ──────────────────────────────────────
+# Commands worth a second look when they appear in something that runs by itself
+SUSPECT_CMD='/dev/(tcp|udp)/|(^|[^[:alnum:]_.-])(nc|ncat|netcat)([[:space:]]+[^|;&]*)?[[:space:]]-[[:alpha:]]*[ec]([[:space:]]|$)|socat[[:space:]].*(exec|system):|mkfifo[[:space:]]|(curl|wget)[[:space:]][^;&]*\|[[:space:]]*(ba|da|z)?sh([[:space:]]|$)|base64[[:space:]]+(-d|--decode)|(^|[;&|*=]|(^|[[:space:]/])(root|sh|bash|source|exec|nohup|@reboot|python[0-9.]*|perl|\.))[[:space:]]*["'\'']?(/tmp|/var/tmp|/dev/shm)/[[:alnum:]_.]|(ba|da|z)?sh[[:space:]]+-i([[:space:]]|$)|python[0-9.]*[[:space:]]+-c.*socket'
+PKG_LIST=""   # every file the package manager installed, one per line
+
+build_package_list() {
+    PKG_LIST=$(mktemp) || { PKG_LIST=""; return; }
+    if command -v dpkg &>/dev/null; then
+        cat /var/lib/dpkg/info/*.list > "$PKG_LIST" 2>/dev/null
+    elif command -v rpm &>/dev/null; then
+        rpm -qal > "$PKG_LIST" 2>/dev/null
+    fi
+}
+
+# True only when we have a package list and the file is not in it. Merged-/usr
+# hosts may record /lib/x for /usr/lib/x and the reverse.
+unpackaged() {
+    [[ -n "$PKG_LIST" && -s "$PKG_LIST" ]] || return 1
+    ! grep -Fxq -e "$1" -e "/usr$1" -e "${1#/usr}" "$PKG_LIST"
+}
+
+# add_persistence category path account detail reasons
+add_persistence() {
+    local category="$1" path="$2" account="$3" detail="$4" why="${5%; }"
+    local owner="" mode="" mtime="" hash="" epoch
+    if [[ -f "$path" ]]; then
+        IFS='|' read -r owner mode epoch < <(stat -Lc '%U|%a|%Y' "$path" 2>/dev/null)
+        [[ -n "${epoch:-}" ]] && mtime=$(date -u -d "@${epoch}" '+%Y-%m-%d %H:%M:%SZ')
+        hash=$(sha256sum "$path" 2>/dev/null | cut -d' ' -f1)
+        if [[ "$mode" == *[2367] ]]; then why="${why:+$why; }writable by any user"; fi
+    fi
+    csv_row "$category" "$path" "$account" "$owner" "$mode" "$mtime" "$hash" "$detail" "$why" >> "${CSV_DIR}/persistence.csv"
+    if [[ -n "$why" ]]; then
+        printf '  [REVIEW] %s: %s%s\n      WHY: %s\n' "$category" "$path" "${account:+ (account $account)}" "$why"
+        [[ -n "$detail" ]] && printf '      %s\n' "${detail:0:300}"
+    fi
+}
+
+# Lines of a script or config file that are not comments
+active_lines() { grep -Ev '^[[:space:]]*(#|;|$)' "$1" 2>/dev/null; }
+
+# A file that runs automatically. check_package=yes flags files no package owns
+check_autorun_file() {
+    local category="$1" path="$2" account="${3:-}" check_package="${4:-no}"
+    local detail="" why="" hits
+    [[ -f "$path" ]] || return 0
+    hits=$(active_lines "$path" | grep -aE "$SUSPECT_CMD" | head -5)
+    if [[ -n "$hits" ]]; then why+="suspicious command; "; detail="$hits"; fi
+    if [[ "$check_package" == yes ]] && unpackaged "$path"; then why+="not installed by any package; "; fi
+    add_persistence "$category" "$path" "$account" "$detail" "$why"
+}
+
+# One row per SSH key that grants access to an account
+check_authorized_keys() {
+    local account="$1" uid="$2" file="$3" line print why
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        why=""
+        if [[ "$uid" == 0 ]]; then why+="key grants root access; "
+        elif (( uid < 1000 )); then why+="key on a system account; "; fi
+        [[ "$line" =~ (^|,)[[:space:]]*(command|environment)= ]] && why+="key runs a forced command or sets environment; "
+        print=""
+        command -v ssh-keygen &>/dev/null && print=$(ssh-keygen -lf - <<< "$line" 2>/dev/null)
+        # fingerprint and comment identify the key; fall back to the raw line
+        add_persistence "ssh_authorized_key" "$file" "$account" "${print:-$line}" "$why"
+    done < "$file"
+}
+
+check_ssh_server_config() {
+    local f line key value why
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        while IFS= read -r line; do
+            read -r key value <<< "${line/=/ }"
+            why=""
+            case "${key,,}" in
+                authorizedkeyscommand)  [[ "${value,,}" != none ]] && why="external program supplies login keys" ;;
+                authorizedkeysfile)     [[ "$value" != ".ssh/authorized_keys" && "$value" != ".ssh/authorized_keys .ssh/authorized_keys2" ]] && why="non-default key file location" ;;
+                permitrootlogin)        [[ "${value,,}" == yes ]] && why="root may log in with a password" ;;
+                permitemptypasswords)   [[ "${value,,}" == yes ]] && why="empty passwords accepted" ;;
+                forcecommand|trustedusercakeys|authorizedprincipalscommand) why="changes who can log in or what runs at login" ;;
+                *) continue ;;
+            esac
+            add_persistence "sshd_setting" "$f" "" "$line" "$why"
+        done < <(active_lines "$f")
+    done
+}
+
+check_systemd_units() {
+    local account="$1" check_package="$2" dir f real cmd why; shift 2
+    for dir in "$@"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r f; do
+            real=$(readlink -f "$f" 2>/dev/null)
+            [[ -f "$real" && -z "${SEEN_UNITS[$real]:-}" ]] || continue
+            SEEN_UNITS[$real]=1
+            cmd=$(grep -E '^[[:space:]]*Exec[A-Za-z]*=' "$real" 2>/dev/null)
+            why=""
+            grep -qaE "$SUSPECT_CMD" <<< "$(sed 's/^[^=]*=[-@:+!]*//' <<< "$cmd")" && why+="suspicious command; "
+            [[ "$check_package" == yes ]] && unpackaged "$real" && why+="not installed by any package; "
+            add_persistence "systemd_unit" "$real" "$account" "$cmd" "$why"
+        done < <(find "$dir" \( -type f -o -type l \) \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf' \) 2>/dev/null)
+    done
+}
+
+check_pam_and_sudo() {
+    local f line why
+    for f in /etc/pam.d/*; do
+        [[ -f "$f" ]] || continue
+        while IFS= read -r line; do
+            why=""
+            [[ "$line" == *pam_exec.so* ]] && why+="PAM runs an external program; "
+            [[ "$line" =~ [[:space:]](/[^[:space:]]+\.so) ]] && why+="PAM module loaded by full path; "
+            [[ "$line" =~ ^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_permit\.so ]] && why+="authentication always succeeds; "
+            [[ -n "$why" ]] && add_persistence "pam_config" "$f" "" "$line" "$why"
+        done < <(active_lines "$f")
+    done
+    for f in /lib/security/*.so /lib64/security/*.so /usr/lib/security/*.so /usr/lib64/security/*.so /lib/*/security/*.so /usr/lib/*/security/*.so; do
+        [[ -f "$f" ]] || continue
+        unpackaged "$(readlink -f "$f")" && add_persistence "pam_module" "$(readlink -f "$f")" "" "" "not installed by any package"
+    done
+    for f in /etc/sudoers /etc/sudoers.d/*; do
+        [[ -f "$f" ]] || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ NOPASSWD|!authenticate ]] && add_persistence "sudoers" "$f" "" "$line" "sudo without a password"
+        done < <(active_lines "$f")
+    done
+}
+
+# Files that differ from what their package shipped (replaced system binaries)
+verify_packages() {
+    csv_header "modified_package_files.csv" "flags,is_config,path"
+    if (( SKIP_PACKAGE_VERIFY )); then echo "  Package verification skipped (--skip-package-verify)"; return; fi
+    local tool="" line flags path config changed=0
+    if command -v dpkg &>/dev/null; then tool="dpkg --verify"
+    elif command -v rpm &>/dev/null; then tool="rpm -Va --nomtime"
+    else echo "  Package verification not available (no dpkg or rpm)"; return; fi
+    log_info "Verifying installed packages (${tool}); this can take several minutes" >&2
+    while IFS= read -r line; do
+        flags=${line%% *}; path="/${line#*/}"
+        config=no; [[ "$line" =~ [[:space:]]c[[:space:]]+/ ]] && config=yes
+        csv_row "$flags" "$config" "$path" >> "${CSV_DIR}/modified_package_files.csv"
+        # "5" means the content digest no longer matches
+        if [[ $config == no && "$flags" == *5* ]]; then
+            echo "  [REVIEW] CONTENT CHANGED: $path"; changed=$((changed+1))
+        fi
+    done < <($tool 2>/dev/null | grep '/')
+    echo "  Package files with changed content (not config): $changed"
+    echo "  An intruder with root can also alter the package database."
+}
+
+# Server-side scripts that pass request data to code execution
+find_web_shells() {
+    local root f hits
+    local pattern='(eval|assert|system|exec|shell_exec|passthru|popen|proc_open)[[:space:]]*\([^;]*(\$_(GET|POST|REQUEST|COOKIE|SERVER)|base64_decode|gzinflate|str_rot13)|Runtime\.getRuntime\(\)\.exec\([^;]*getParameter'
+    for root in /var/www /srv/www /srv/http /usr/share/nginx/html /var/lib/tomcat*/webapps /opt/tomcat*/webapps /home/*/public_html; do
+        [[ -d "$root" ]] || continue
+        while IFS= read -r -d '' f; do
+            hits=$(grep -aE -m3 "$pattern" "$f" 2>/dev/null | cut -c1-200)
+            [[ -n "$hits" ]] && add_persistence "web_shell_pattern" "$f" "" "$hits" "request data or decoded text reaches code execution"
+        done < <(find "$root" -xdev -type f -size -2M \( -iname '*.php*' -o -iname '*.phtml' -o -iname '*.jsp*' -o -iname '*.cgi' \) -print0 2>/dev/null)
+    done
+}
+
+collect_persistence() {
+    log_section "12. Persistence & Backdoor Checks"
+    section_header "12. PERSISTENCE & BACKDOOR CHECKS"
+    csv_header "persistence.csv" "category,path,account,owner,mode,modified_utc,sha256,detail,review_reasons"
+    build_package_list
+    local -A SEEN_UNITS=() seen_home=()
+    local f account uid home
+    {
+        echo "[Entries needing review] (everything examined is in persistence.csv)"
+        check_ssh_server_config
+
+        while IFS=: read -r account _ uid _ _ home _; do
+            [[ -d "$home" && "$home" != / && -z "${seen_home[$home]:-}" ]] || continue
+            seen_home[$home]=1
+            check_authorized_keys "$account" "$uid" "$home/.ssh/authorized_keys"
+            check_authorized_keys "$account" "$uid" "$home/.ssh/authorized_keys2"
+            for f in .bashrc .bash_profile .bash_login .bash_logout .profile .zshrc .zshenv .zprofile .xprofile .xsessionrc; do
+                check_autorun_file "shell_startup" "$home/$f" "$account"
+            done
+            for f in "$home"/.config/autostart/*.desktop; do
+                check_autorun_file "desktop_autostart" "$f" "$account"
+            done
+            check_systemd_units "$account" no "$home/.config/systemd/user"
+        done < <(getent passwd 2>/dev/null || cat /etc/passwd)
+
+        check_systemd_units "" yes /etc/systemd/system /etc/systemd/user /run/systemd/system \
+            /usr/lib/systemd/system /usr/lib/systemd/user /lib/systemd/system
+
+        for f in /etc/profile /etc/bash.bashrc /etc/bashrc /etc/zshrc /etc/zsh/zshrc /etc/zshenv /etc/environment; do
+            check_autorun_file "shell_startup" "$f"
+        done
+        for f in /etc/profile.d/*;    do check_autorun_file "shell_startup" "$f" "" yes; done
+        for f in /etc/init.d/*;       do check_autorun_file "init_script" "$f" "" yes; done
+        for f in /etc/rc.local /etc/rc.d/rc.local; do check_autorun_file "rc_local" "$f" "" yes; done
+        for f in /etc/update-motd.d/*; do check_autorun_file "motd_script" "$f" "" yes; done
+        for f in /etc/xdg/autostart/*.desktop; do check_autorun_file "desktop_autostart" "$f" "" yes; done
+        for f in /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/* \
+                 /var/spool/cron/* /var/spool/cron/crontabs/*; do
+            check_autorun_file "cron" "$f"
+        done
+        for f in /etc/udev/rules.d/*.rules; do
+            [[ -f "$f" ]] || continue
+            if active_lines "$f" | grep -qE 'RUN(\{program\})?\+?='; then
+                add_persistence "udev_rule" "$f" "" "$(active_lines "$f" | grep -E 'RUN' | head -5)" \
+                    "$(unpackaged "$f" && echo 'runs a program and is not installed by any package')"
+            fi
+        done
+        [[ -s /etc/ld.so.preload ]] && add_persistence "ld_preload" /etc/ld.so.preload "" "$(cat /etc/ld.so.preload)" "libraries forced into every program"
+
+        check_pam_and_sudo
+        find_web_shells
+
+        echo ""
+        echo "[System files that differ from their package]"
+        verify_packages
+    } >> "$REPORT_FILE"
+    [[ -n "$PKG_LIST" ]] && rm -f "$PKG_LIST"
+    log_info "Persistence checks: ${CSV_DIR}/persistence.csv"
+}
+
 # ─── SUMMARY GENERATION ─────────────────────────────────────────────────────
 generate_summary() {
     log_section "Generating Summary"
@@ -1361,7 +1588,7 @@ EOF
 
 # ─── MAIN ───────────────────────────────────────────────────────────────────
 usage() {
-    echo "Usage: sudo $0 [--memory-dumper /path/to/avml] [--browser-artifacts] [--ioc-file FILE] [--no-icons]"
+    echo "Usage: sudo $0 [--memory-dumper /path/to/avml] [--browser-artifacts] [--ioc-file FILE] [--skip-package-verify] [--no-icons]"
 }
 
 hash_evidence() {
@@ -1381,6 +1608,7 @@ main() {
                 IOC_FILE="${2:-}"
                 [[ -r "$IOC_FILE" ]] || { echo "Indicator file not readable: ${IOC_FILE}" >&2; exit 2; }
                 IOC_FILE=$(readlink -f "$IOC_FILE"); BROWSER_ARTIFACTS=1; shift 2 ;;
+            --skip-package-verify) SKIP_PACKAGE_VERIFY=1; shift ;;
             --no-icons) USE_ICONS=0; shift ;;
             -h|--help)  usage; exit 0 ;;
             *)          usage >&2; exit 2 ;;
@@ -1407,6 +1635,7 @@ main() {
     collect_process_logs
     collect_wtmp_logs
     collect_browser_artifacts
+    collect_persistence
     generate_summary
 
     echo ""
